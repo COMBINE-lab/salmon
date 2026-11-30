@@ -396,11 +396,10 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
     // (seq/GC; positional bias is sequence-free). In sketch mode without seq/GC
     // bias we can skip loading them entirely — with a genome decoy this is a
     // multi-GB resident-memory saving.
-    // The bias models read whole transcripts as bytes; mapping only reads short
-    // windows, so it holds them at two bits per base.
-    let refseq_load = if opts.seq_bias || opts.gc_bias {
-        RefseqLoad::Bytes
-    } else if !opts.sketch {
+    // Mapping only reads short windows, so it holds them at two bits per
+    // base; the bias models read whole transcripts as bytes, but only when
+    // the RAD is quantified, from a load of their own.
+    let refseq_load = if !opts.sketch {
         RefseqLoad::Packed
     } else {
         RefseqLoad::None
