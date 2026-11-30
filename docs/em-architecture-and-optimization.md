@@ -996,13 +996,14 @@ run's peak footprint goes from 4.29–4.32 to 3.65–3.73 GB, its instructions
 from 1,606–1,610 to 1,582–1,588 G (−1.4%) and its page reclaims from
 313–386k to 262–271k. The CPU run retires 4,496–4,500 G instead of
 4,504–4,505 G and its peak footprint does not move (2.10–2.17 GB): with
-`--dumpEq` it is set by the EM that follows the dump. `quant.sf` and the
+`--dumpEq` it is, at 10M pairs, set by the EM that follows the dump
+(the phases were not separated at this size). `quant.sf` and the
 classes are identical in every pair.
 
 The 12–14 s of system time of a CPU run (3% of its CPU time) has no single
 source. Sampled during the mapping pass, the kernel calls on a core are
-`madvise`, `write` and `read`, together under 0.1 s per second of wall
-time. The other kernel frames are threads parked on paraseq's reader lock,
+`madvise`, `write` and `read`, together about 0.12 s per second of wall
+time (the RAD pass and the EM were not sampled). The other kernel frames are threads parked on paraseq's reader lock,
 the RAD writer and the thread pool; what their wake-ups cost is not visible
 to a user-space sampler, and was measured on a loaded machine.
 
