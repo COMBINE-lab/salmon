@@ -1739,18 +1739,29 @@ fn write_outputs(opts: &AlignQuantOptions, res: &AlignQuantResult) -> Result<()>
         let sd = opts.sig_digits as usize;
         salmon_core::write_via_rename(&dir.join("quant.sf"), |w| {
             writeln!(w, "Name\tLength\tEffectiveLength\tTPM\tNumReads")?;
-            for &i in &rows {
-                writeln!(
-                    w,
-                    "{}\t{}\t{:.*}\t{:.6}\t{:.*}",
-                    res.names[i],
-                    res.lengths[i],
-                    sd,
-                    res.eff_lengths[i],
-                    res.tpm[i],
-                    sd,
-                    res.counts[i]
-                )?;
+            // formatted in parallel chunks, written in row order
+            let parts = rows
+                .par_chunks(8192)
+                .map(|c| {
+                    let mut b = Vec::new();
+                    for &i in c {
+                        writeln!(
+                            b,
+                            "{}\t{}\t{:.*}\t{:.6}\t{:.*}",
+                            res.names[i],
+                            res.lengths[i],
+                            sd,
+                            res.eff_lengths[i],
+                            res.tpm[i],
+                            sd,
+                            res.counts[i]
+                        )?;
+                    }
+                    Ok(b)
+                })
+                .collect::<std::io::Result<Vec<_>>>()?;
+            for p in parts {
+                w.write_all(&p)?;
             }
             Ok(())
         })
