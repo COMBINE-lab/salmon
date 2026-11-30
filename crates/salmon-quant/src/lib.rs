@@ -488,6 +488,9 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
                     let mut gpu = KmerGpu::new(&table, skip == SkippingStrategy::Permissive)?;
                     // here, not on the first mapping batches
                     gpu.warm_up(&table);
+                    // the host copy is on the device now: free it before the
+                    // occurrence lists are built beside it
+                    drop(table);
                     // the target selection too, on the backends that have it
                     let select = sh::occurrences(idx).is_some_and(|(off, ent, ref_len_bits)| {
                         let occ = salmon_infer::kmers::Occurrences {

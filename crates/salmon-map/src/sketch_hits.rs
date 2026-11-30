@@ -126,10 +126,21 @@ pub fn occurrences(index: &ReferenceIndex) -> Option<(Vec<u32>, Vec<u64>, u32)> 
     {
         off.push(off.last()?.checked_add(u32::try_from(n).ok()?)?);
     }
-    let ent: Vec<u64> = (0..nu)
-        .into_par_iter()
-        .flat_map_iter(|u| ct.contig_entries(u as u64).iter())
-        .collect();
+    // filled in place: a parallel `collect` of lists of unknown length holds
+    // them twice while it joins them
+    let mut ent = vec![0u64; *off.last()? as usize];
+    let mut lists = Vec::with_capacity(nu);
+    let mut rest = &mut ent[..];
+    for w in off.windows(2) {
+        let (list, tail) = rest.split_at_mut((w[1] - w[0]) as usize);
+        lists.push(list);
+        rest = tail;
+    }
+    lists.into_par_iter().enumerate().for_each(|(u, list)| {
+        for (e, v) in list.iter_mut().zip(ct.contig_entries(u as u64).iter()) {
+            *e = v;
+        }
+    });
     let sorted = off.par_windows(2).all(|w| {
         ent[w[0] as usize..w[1] as usize]
             .windows(2)
