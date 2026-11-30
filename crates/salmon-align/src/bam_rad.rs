@@ -133,12 +133,13 @@ pub fn write_alignment_rad(
     // Reference sequences for the error model: supplied index sequences take
     // precedence, else load the `-t` FASTA (mirrors `quantify_rad`). Absent ⇒ no
     // error model (the MVP AS-score path).
-    let ref_bytes: Option<salmon_core::RefSeqs> = if let Some(rs) = &opts.ref_seqs {
-        Some(rs.clone())
+    // borrowed when the caller supplies them: a copy would hold every base twice
+    let loaded;
+    let ref_bytes: Option<&salmon_core::RefSeqs> = if let Some(rs) = &opts.ref_seqs {
+        Some(rs)
     } else if let Some(t) = &opts.transcripts {
-        Some(salmon_core::RefSeqs::from_sequences(load_ref_bytes(
-            t, &names, &lengths,
-        )?))
+        loaded = salmon_core::RefSeqs::from_sequences(load_ref_bytes(t, &names, &lengths)?);
+        Some(&loaded)
     } else {
         None
     };
@@ -192,7 +193,7 @@ pub fn write_alignment_rad(
     let nthreads = rayon::current_num_threads().max(1);
 
     let summary = if use_error_model {
-        let ref_bytes = ref_bytes.as_ref().unwrap();
+        let ref_bytes = ref_bytes.unwrap();
         let error_bins = opts.num_error_bins.max(1);
         // Pass A — train the counting error model + FLD + naive-eq (records not
         // written yet; scores aren't final). Per-worker counting models are

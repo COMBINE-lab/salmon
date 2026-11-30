@@ -2146,8 +2146,10 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
     // is requested; mirrors alignment mode). Seq/GC need the transcript bytes; the
     // GC store is a rank bitvector over the concatenated references; positional
     // bias needs only the per-transcript length classes.
-    let ref_bytes: salmon_core::RefSeqs = if !bias_on {
-        salmon_core::RefSeqs::default()
+    // borrowed when the caller supplies them: a copy would hold every base twice
+    use std::borrow::Cow;
+    let ref_bytes: Cow<'_, salmon_core::RefSeqs> = if !bias_on {
+        Cow::Owned(salmon_core::RefSeqs::default())
     } else if let Some(rs) = &opts.ref_seqs {
         // Sequences supplied directly (e.g. by `--deterministic`, from the index).
         // They are in transcript-id order, which is the RAD ref-name order.
@@ -2157,14 +2159,15 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
             rs.len(),
             names.len()
         );
-        rs.clone()
+        Cow::Borrowed(rs)
     } else {
-        salmon_core::RefSeqs::from_sequences(crate::load_ref_bytes(
+        Cow::Owned(salmon_core::RefSeqs::from_sequences(crate::load_ref_bytes(
             opts.transcripts.as_ref().unwrap(),
             &names,
             &lengths,
-        )?)
+        )?))
     };
+    let ref_bytes: &salmon_core::RefSeqs = &ref_bytes;
     let (gc_rank, gc_offsets): (Option<salmon_model::GcRank>, Vec<u64>) = if opts.gc_bias {
         // `RefSeqs` already holds exactly what the rank bitvector wants: the
         // references concatenated, plus their endpoints. Previously this rebuilt
@@ -2245,7 +2248,7 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
                 hard_filter: opts.hard_filter,
                 discard_orphans: opts.discard_orphans,
                 abundances: abund,
-                ref_bytes: &ref_bytes,
+                ref_bytes,
                 gc_store: &gc_store,
                 length_class: length_class.as_deref(),
             };
@@ -2370,7 +2373,7 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
         bias_dump = crate::apply_bias_correction(
             num_refs,
             num_targets,
-            &ref_bytes,
+            ref_bytes,
             &gc_store,
             &lengths,
             length_class.as_deref(),
@@ -2427,7 +2430,7 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
                 hard_filter: opts.hard_filter,
                 discard_orphans: opts.discard_orphans,
                 abundances: &bias_abund,
-                ref_bytes: &ref_bytes,
+                ref_bytes,
                 gc_store: &gc_store,
                 length_class: length_class.as_deref(),
             };
@@ -2456,7 +2459,7 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
             bias_dump = crate::apply_bias_correction(
                 num_refs,
                 num_targets,
-                &ref_bytes,
+                ref_bytes,
                 &gc_store,
                 &lengths,
                 length_class.as_deref(),
