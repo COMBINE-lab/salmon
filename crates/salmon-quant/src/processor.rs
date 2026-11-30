@@ -168,6 +168,8 @@ pub(crate) struct Shared<'a> {
 #[derive(Default)]
 pub(crate) struct Counters {
     pub processed: u64,
+    /// flushed with `processed`, once per batch
+    pub mapped: u64,
     pub orphan: u64,
     /// see [`Shared::num_frags_compat`]
     pub frags_compat: u64,
@@ -364,10 +366,7 @@ fn record_discrete(
     // is quantified, so it is not mapped: counting it here made `--skipQuant`
     // (which reports these phase-1 totals) disagree with the full run.
     if !wrong_strand_dropped {
-        // Stays shared, unlike the other tallies: `record` reads this running
-        // total to gate the auxiliary models (see `use_aux`), so a per-worker
-        // count merged at thread end would leave it at zero for the whole run.
-        sh.num_mapped.fetch_add(1, Ordering::Relaxed);
+        counters.mapped += 1;
         // Same orphan definition `record` uses: a fragment's surviving mappings
         // share one status, so the first is representative. Counting it here is
         // what lets `--deterministic` report the concordant/orphan split in
@@ -526,8 +525,7 @@ fn record(
     // quantifies as nothing — which also broke the invariant `Σ NumReads ==
     // num_mapped`. C++ salmon likewise counts a fragment as mapped only once it
     // has a compatible mapping.
-    // (Shared rather than per-worker so the progress display can poll it.)
-    sh.num_mapped.fetch_add(1, Ordering::Relaxed);
+    counters.mapped += 1;
     // Classify the fragment as orphan when only one mate of a pair was placed
     // (PairedEndLeft / PairedEndRight). Single-end libraries never count as
     // orphan here.
@@ -695,6 +693,8 @@ impl<'a, 'r> PairedParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
         // Reused across the batch's reads (the `*_into` calls clear it), so the
         // per-fragment result Vec isn't reallocated per read.
         let mut placements: Vec<ScoredMapping> = Vec::new();
+        // likewise the RAD record's hits
+        let mut rad_hits = Vec::new();
         for (r1, r2) in pairs {
             // Per fragment, not per batch: a batch runs far longer than one
             // broker sampling window, so a per-batch counter would leave whole
@@ -777,12 +777,13 @@ impl<'a, 'r> PairedParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
             }
             if let (Some(rad), Some(buf)) = (sh.rad, rad_buf.as_mut()) {
                 if !placements.is_empty() {
-                    let rec = build_rad_record(&placements);
+                    let rec = build_rad_record(&placements, std::mem::take(&mut rad_hits));
                     buf.write(&rec, rad.context()).map_err(|e| {
                         paraseq::Error::from(std::io::Error::other(format!(
                             "serializing RAD record: {e:#}"
                         )))
                     })?;
+                    rad_hits = rec.hits;
                 }
             }
             if let Some(acc) = sh.discrete_fld {
@@ -844,6 +845,8 @@ impl<'a, 'r> ParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
         }
         // Reused across the batch's reads (the `*_into` calls clear it).
         let mut placements: Vec<ScoredMapping> = Vec::new();
+        // likewise the RAD record's hits
+        let mut rad_hits = Vec::new();
         for rec in records {
             busy.tick(); // see the paired-end loop
             let s = rec.seq();
@@ -904,12 +907,13 @@ impl<'a, 'r> ParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
             }
             if let (Some(rad), Some(buf)) = (sh.rad, rad_buf.as_mut()) {
                 if !placements.is_empty() {
-                    let radrec = build_rad_record(&placements);
+                    let radrec = build_rad_record(&placements, std::mem::take(&mut rad_hits));
                     buf.write(&radrec, rad.context()).map_err(|e| {
                         paraseq::Error::from(std::io::Error::other(format!(
                             "serializing RAD record: {e:#}"
                         )))
                     })?;
+                    rad_hits = radrec.hits;
                 }
             }
             if let Some(acc) = sh.discrete_fld {
@@ -945,6 +949,8 @@ impl<'a, 'r> ParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
 fn flush_processed(proc: &mut QuantProcessor) {
     let n = std::mem::take(&mut proc.counters.processed);
     proc.shared.num_processed.fetch_add(n, Ordering::Relaxed);
+    let n = std::mem::take(&mut proc.counters.mapped);
+    proc.shared.num_mapped.fetch_add(n, Ordering::Relaxed);
 }
 
 /// Flush this thread's accumulated SAM buffer to the shared writer (under lock).
@@ -977,42 +983,43 @@ fn flush_bam(proc: &mut QuantProcessor) -> paraseq::Result<()> {
 /// fragment length and the mate strand for proper pairs, the unpaired sentinel
 /// otherwise. `score` is recorded for the selective-alignment profile and
 /// ignored when writing the sketch profile.
-fn build_rad_record(placements: &[ScoredMapping]) -> salmon_rad::SalmonBulkRecord {
-    let hits = placements
-        .iter()
-        .map(|m| {
-            let paired = m.status == MateStatus::PairedEndPaired;
-            // Shared bulk frag_len/pos convention (see RadHit::for_placement):
-            // proper pair → real fragment_len; orphan/SE → the mapped mate's
-            // read_len in the slot, so the reader recovers the bounded-CMF orphan
-            // weight rather than a flat penalty.
-            //
-            // `pos` is the fragment's leftmost base for a proper pair and the
-            // mapped read's LEFTMOST base for an orphan / single-end hit: the
-            // reader derives a reverse read's 5' end as `pos + read_len - 1` and
-            // its ambiguous-length bound as `pos + read_len`. `ref_pos` is the
-            // read's 5' end (the rightmost base for a reverse read), so it must
-            // not be written for unpaired hits; `fw_pos`/`rc_pos` carry the
-            // leftmost on the read's own strand.
-            let pos = if paired {
-                m.ref_pos
-            } else if m.is_fw {
-                m.fw_pos
-            } else {
-                m.rc_pos
-            };
-            salmon_rad::RadHit::for_placement(
-                m.tid,
-                m.is_fw,
-                m.r2_fw,
-                pos,
-                paired,
-                m.fragment_len,
-                m.read_len,
-                m.score,
-            )
-        })
-        .collect();
+fn build_rad_record(
+    placements: &[ScoredMapping],
+    mut hits: Vec<salmon_rad::RadHit>,
+) -> salmon_rad::SalmonBulkRecord {
+    hits.clear();
+    hits.extend(placements.iter().map(|m| {
+        let paired = m.status == MateStatus::PairedEndPaired;
+        // Shared bulk frag_len/pos convention (see RadHit::for_placement):
+        // proper pair → real fragment_len; orphan/SE → the mapped mate's
+        // read_len in the slot, so the reader recovers the bounded-CMF orphan
+        // weight rather than a flat penalty.
+        //
+        // `pos` is the fragment's leftmost base for a proper pair and the
+        // mapped read's LEFTMOST base for an orphan / single-end hit: the
+        // reader derives a reverse read's 5' end as `pos + read_len - 1` and
+        // its ambiguous-length bound as `pos + read_len`. `ref_pos` is the
+        // read's 5' end (the rightmost base for a reverse read), so it must
+        // not be written for unpaired hits; `fw_pos`/`rc_pos` carry the
+        // leftmost on the read's own strand.
+        let pos = if paired {
+            m.ref_pos
+        } else if m.is_fw {
+            m.fw_pos
+        } else {
+            m.rc_pos
+        };
+        salmon_rad::RadHit::for_placement(
+            m.tid,
+            m.is_fw,
+            m.r2_fw,
+            pos,
+            paired,
+            m.fragment_len,
+            m.read_len,
+            m.score,
+        )
+    }));
     salmon_rad::SalmonBulkRecord::from_placements(placements.iter().map(|m| m.status), hits)
 }
 
@@ -1075,7 +1082,7 @@ mod rad_record_tests {
             MateStatus::PairedEndRight,
         ] {
             for is_fw in [true, false] {
-                let rec = build_rad_record(&[mapping(status, is_fw, 300, 76)]);
+                let rec = build_rad_record(&[mapping(status, is_fw, 300, 76)], Vec::new());
                 assert_eq!(rec.hits[0].pos, 300, "{status:?} fw={is_fw}");
                 assert_eq!(rec.hits[0].frag_len, 76);
             }
@@ -1090,7 +1097,7 @@ mod rad_record_tests {
         m.fragment_len = 250;
         m.fw_pos = 120;
         m.rc_pos = 369;
-        let rec = build_rad_record(&[m]);
+        let rec = build_rad_record(&[m], Vec::new());
         assert_eq!((rec.hits[0].pos, rec.hits[0].frag_len), (120, 250));
     }
 }
