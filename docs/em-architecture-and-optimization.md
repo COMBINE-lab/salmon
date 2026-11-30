@@ -977,6 +977,35 @@ identical classes and `quant.sf`. The producer now waits on the workers. In
 their time, about 15% is contention on the equivalence-class builder's
 shard locks (`add_slices`).
 
+**Memory.** The peak of the GPU path is set while the lookup is built and
+uploaded, not while mapping; the CPU path peaks in the RAD pass and the EM
+(10M pairs: 0.84 GB while mapping, 1.74 GB in the RAD pass). Three changes
+follow from that. The build thread frees the host k-mer table before it
+builds the occurrence lists, and fills those lists in place instead of
+collecting them. The read-ahead reuses its 4 MiB chunks, handed back over a
+channel, instead of allocating and zeroing one per read. The RAD pass
+reserves each blob from the lz4 size prefixes and hands 4 chunks to a worker
+instead of 16, a batch size chosen when a chunk was 64 KiB (it is now about
+0.7 MB). On 10M pairs the GPU mapping pass peaks at 3.5–3.75 GB instead of
+4.2–4.3 GB with 15% fewer page reclaims, and a replay of the RAD pass peaks
+at 0.78 GB instead of 1.47 GB.
+
+On the whole of ERR188044, with these and the changes of #1385–#1387, in 2
+alternated pairs under a load average of 26–65 (so no wall time): the GPU
+run's peak footprint goes from 4.29–4.32 to 3.65–3.73 GB, its instructions
+from 1,606–1,610 to 1,582–1,588 G (−1.4%) and its page reclaims from
+313–386k to 262–271k. The CPU run retires 4,496–4,500 G instead of
+4,504–4,505 G and its peak footprint does not move (2.10–2.17 GB): with
+`--dumpEq` it is set by the EM that follows the dump. `quant.sf` and the
+classes are identical in every pair.
+
+The 12–14 s of system time of a CPU run (3% of its CPU time) has no single
+source. Sampled during the mapping pass, the kernel calls on a core are
+`madvise`, `write` and `read`, together under 0.1 s per second of wall
+time. The other kernel frames are threads parked on paraseq's reader lock,
+the RAD writer and the thread pool; what their wake-ups cost is not visible
+to a user-space sampler, and was measured on a loaded machine.
+
 **Where the mapping phase's time goes.** Under `RUST_LOG=salmon::timing=debug`,
 each mapping thread charges its time to stages, and the run logs the sums in
 thread-seconds (`map stage`). On ERR188044 (16 threads):
