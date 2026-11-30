@@ -367,8 +367,12 @@ pub fn plan(
 fn read_ahead(mut inner: Box<dyn std::io::Read + Send>) -> Box<dyn std::io::Read + Send> {
     const CHUNK: usize = 4 << 20;
     let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(4);
+    // consumed chunks come back, so a run allocates (and zeroes) a handful
+    // of them, not one per 4 MiB of input
+    let (back, used) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || loop {
-        let mut buf = vec![0u8; CHUNK];
+        let mut buf = used.try_recv().unwrap_or_default();
+        buf.resize(CHUNK, 0);
         let mut n = 0;
         while n < CHUNK {
             match inner.read(&mut buf[n..]) {
@@ -389,6 +393,7 @@ fn read_ahead(mut inner: Box<dyn std::io::Read + Send>) -> Box<dyn std::io::Read
     });
     Box::new(ReadAhead {
         rx,
+        back,
         cur: Vec::new(),
         pos: 0,
     })
@@ -396,6 +401,7 @@ fn read_ahead(mut inner: Box<dyn std::io::Read + Send>) -> Box<dyn std::io::Read
 
 struct ReadAhead {
     rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    back: std::sync::mpsc::Sender<Vec<u8>>,
     cur: Vec<u8>,
     pos: usize,
 }
@@ -405,7 +411,7 @@ impl std::io::Read for ReadAhead {
         while self.pos == self.cur.len() {
             match self.rx.recv() {
                 Ok(chunk) => {
-                    self.cur = chunk?;
+                    let _ = self.back.send(std::mem::replace(&mut self.cur, chunk?));
                     self.pos = 0;
                 }
                 Err(_) => return Ok(0),
