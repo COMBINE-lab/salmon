@@ -923,7 +923,7 @@ where
     W: Fn(&mut dyn Iterator<Item = MetaChunk<R>>) + Sync,
 {
     /// chunks per hand-off: a meta-chunk's worth for the workers
-    const BATCH: usize = 16;
+    const BATCH: usize = 4;
     type Batch = (usize, Vec<(u32, Vec<u8>)>);
     let ctx = prelude
         .get_record_context_prefer_roles::<R::ParsingContext>()
@@ -936,7 +936,16 @@ where
     // [nbytes][nrec][records] per chunk, as libradicl's producer lays it out
     // (`Chunk::from_bytes` reads the header in native byte order)
     let decode = |(first, batch): Batch| -> Result<MetaChunk<R>> {
-        let (mut blob, mut nrec_all) = (Vec::new(), 0u32);
+        // lz4 chunks start with their decompressed size: reserve the blob once
+        // (capped, as a corrupt prefix must not size an allocation)
+        let hint: usize = batch
+            .iter()
+            .map(|(_, p)| match (codec, p.first_chunk::<4>()) {
+                (libradicl::ChunkCodec::Lz4, Some(b)) => u32::from_le_bytes(*b) as usize + 8,
+                _ => p.len() + 8,
+            })
+            .sum();
+        let (mut blob, mut nrec_all) = (Vec::with_capacity(hint.min(1 << 28)), 0u32);
         let n = batch.len();
         for (nrec, payload) in batch {
             let decoded = libradicl::codec::decompress_payload(codec, &payload)?;
