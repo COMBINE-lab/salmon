@@ -46,7 +46,7 @@
 use std::hash::{Hash, Hasher};
 // xxh3 is a very fast non-cryptographic hash. We only need speed and good bit
 // mixing here, not any security property.
-use xxhash_rust::xxh3::Xxh3;
+use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
 
 /// The label ("key") of an equivalence class.
 ///
@@ -141,10 +141,9 @@ impl TranscriptGroup {
         // groups differing only in their bin pattern hash differently. Feeding
         // both arrays into one hasher (rather than combining two digests) means
         // the bin pattern is mixed through the whole digest.
-        let mut h = Xxh3::new();
-        h.update(bytemuck_cast(txps));
-        h.update(bytemuck_cast(bins));
-        h.digest()
+        // one-shot calls: a streaming state costs more to set up than these
+        // short labels cost to hash
+        xxh3_64_with_seed(bytemuck_cast(bins), xxh3_64(bytemuck_cast(txps)))
     }
 
     /// How many transcripts are in this class label.
