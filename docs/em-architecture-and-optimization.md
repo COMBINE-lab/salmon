@@ -990,6 +990,14 @@ instead of 16, a batch size chosen when a chunk was 64 KiB (it is now about
 4.2–4.3 GB with 15% fewer page reclaims, and a replay of the RAD pass peaks
 at 0.78 GB instead of 1.47 GB.
 
+On Metal each mapping thread also reads the lookup's results in place, from
+the buffers the device filled, instead of copying them to vectors of its own
+(about 16 MB per thread). The footprint at the end of the mapping pass goes
+from 3.00–3.04 to 2.65–2.75 GB at `-p 16` and from 2.37 to 2.30 GB at `-p 4`
+(10M pairs, 2 alternated pairs). The peak, set while the lookup is built,
+does not move, nor does the mapping time (12 alternated pairs, 2.50–2.95 s
+on both sides). CUDA and ROCm have no shared memory and keep their copy.
+
 On the whole of ERR188044, with these and the changes of #1385–#1387, in 2
 alternated pairs under a load average of 26–65 (so no wall time): the GPU
 run's peak footprint goes from 4.29–4.32 to 3.65–3.73 GB, its instructions

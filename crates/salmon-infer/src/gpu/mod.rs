@@ -51,6 +51,8 @@ mod metal;
 mod rocm;
 #[cfg(gpu)]
 pub(crate) use backend::{available, KmerDevice};
+#[cfg(gpu = "metal")]
+pub(crate) use metal::KmerScratch;
 
 /// M-steps submitted between two convergence checks (each check reads back
 /// two iterates).

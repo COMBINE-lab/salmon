@@ -1521,11 +1521,11 @@ impl KmerGpu {
             );
             off.push(seq.len() as u32);
         }
-        let (mut h, mut c) = (Vec::new(), Vec::new());
+        let mut out = BatchOut::default();
         let mut best = f64::MAX;
         for i in 0..40 {
             let t = std::time::Instant::now();
-            if self.hits(&seq, &off, &mut h, &mut c).is_err() {
+            if self.hits(&seq, &off, &mut out).is_err() {
                 return;
             }
             let dt = t.elapsed().as_secs_f64();
@@ -1561,44 +1561,11 @@ impl KmerGpu {
     }
 
     /// [`Self::hits`], then each read's targets as [`select_ref`] finds them
-    /// from those hits: read `i`'s are `sel[i * SEL_CAP..][..nsel[i]]` unless
-    /// `nsel[i]` is [`SEL_CPU`] or [`SEL_OVER`]. Needs
+    /// from those hits: read `i`'s are `out.sel()[i * SEL_CAP..][..nsel[i]]`
+    /// unless `out.nsel()[i]` is [`SEL_CPU`] or [`SEL_OVER`]. Needs
     /// [`Self::set_occurrences`].
-    pub fn hits_select(
-        &self,
-        seq: &[u8],
-        off: &[u32],
-        hits: &mut Vec<Hit>,
-        counts: &mut Vec<u32>,
-        sel: &mut Vec<Sel>,
-        nsel: &mut Vec<u32>,
-    ) -> Result<(), String> {
-        let n = off.len().saturating_sub(1);
-        // no clear: past each read's count is never read
-        hits.resize(n * HITS_CAP, [0; 3]);
-        counts.clear();
-        counts.resize(n, 0);
-        sel.resize(n * SEL_CAP, [0; 3]);
-        nsel.clear();
-        nsel.resize(n, 0);
-        if n == 0 {
-            return Ok(());
-        }
-        #[cfg(gpu)]
-        {
-            self.dev.run(
-                seq,
-                off,
-                hits.as_flattened_mut(),
-                counts,
-                Some((sel.as_flattened_mut(), nsel)),
-            )
-        }
-        #[cfg(not(gpu))]
-        {
-            let _ = seq;
-            Err("this build has no GPU backend".into())
-        }
+    pub fn hits_select(&self, seq: &[u8], off: &[u32], out: &mut BatchOut) -> Result<(), String> {
+        self.run(seq, off, out, true)
     }
 
     /// Bytes the device holds now, on the backends that report it (Metal).
@@ -1614,32 +1581,105 @@ impl KmerGpu {
     }
 
     /// The raw hits of the reads `seq[off[i]..off[i + 1]]`: read `i`'s first
-    /// `min(counts[i], HITS_CAP)` hits are `hits[i * HITS_CAP..]`, and
-    /// `counts[i] > HITS_CAP` means it had more. Safe to call from many threads.
-    pub fn hits(
-        &self,
-        seq: &[u8],
-        off: &[u32],
-        hits: &mut Vec<Hit>,
-        counts: &mut Vec<u32>,
-    ) -> Result<(), String> {
-        let n = off.len().saturating_sub(1);
-        // no clear: past each read's count is never read
-        hits.resize(n * HITS_CAP, [0; 3]);
-        counts.clear();
-        counts.resize(n, 0);
-        if n == 0 {
-            return Ok(());
-        }
-        #[cfg(gpu)]
+    /// `min(counts[i], HITS_CAP)` hits are `out.hits()[i * HITS_CAP..]`, and
+    /// `out.counts()[i] > HITS_CAP` means it had more. Safe to call from many
+    /// threads, each with its own `out`.
+    pub fn hits(&self, seq: &[u8], off: &[u32], out: &mut BatchOut) -> Result<(), String> {
+        self.run(seq, off, out, false)
+    }
+
+    fn run(&self, seq: &[u8], off: &[u32], out: &mut BatchOut, select: bool) -> Result<(), String> {
+        #[cfg(gpu = "metal")]
         {
-            self.dev
-                .run(seq, off, hits.as_flattened_mut(), counts, None)
+            self.dev.run(seq, off, select, &mut out.dev)
         }
-        #[cfg(not(gpu))]
+        #[cfg(not(gpu = "metal"))]
         {
-            let _ = seq;
-            Err("this build has no GPU backend".into())
+            let n = off.len().saturating_sub(1);
+            let (hits, counts, sel, nsel) = &mut out.host;
+            // no clear: past each read's count is never read
+            hits.resize(n * HITS_CAP, [0; 3]);
+            counts.clear();
+            counts.resize(n, 0);
+            nsel.clear();
+            if select {
+                sel.resize(n * SEL_CAP, [0; 3]);
+                nsel.resize(n, 0);
+            }
+            if n == 0 {
+                return Ok(());
+            }
+            #[cfg(gpu)]
+            {
+                let sel = select.then(|| (sel.as_flattened_mut(), nsel.as_mut_slice()));
+                self.dev.run(seq, off, hits.as_flattened_mut(), counts, sel)
+            }
+            #[cfg(not(gpu))]
+            {
+                let _ = seq;
+                Err("this build has no GPU backend".into())
+            }
+        }
+    }
+}
+
+/// One batch's results, kept by the caller from one call to the next. Metal
+/// reads them in place from the buffers the device filled (unified memory);
+/// the other backends copy them to the host.
+#[derive(Default)]
+pub struct BatchOut {
+    #[cfg(gpu = "metal")]
+    dev: crate::gpu::KmerScratch,
+    #[cfg(not(gpu = "metal"))]
+    host: (Vec<Hit>, Vec<u32>, Vec<Sel>, Vec<u32>),
+}
+
+impl BatchOut {
+    /// `HITS_CAP` hits per read of the last successful call.
+    pub fn hits(&self) -> &[Hit] {
+        #[cfg(gpu = "metal")]
+        {
+            self.dev.hits().as_chunks().0
+        }
+        #[cfg(not(gpu = "metal"))]
+        {
+            &self.host.0
+        }
+    }
+
+    /// One hit count per read.
+    pub fn counts(&self) -> &[u32] {
+        #[cfg(gpu = "metal")]
+        {
+            self.dev.counts()
+        }
+        #[cfg(not(gpu = "metal"))]
+        {
+            &self.host.1
+        }
+    }
+
+    /// `SEL_CAP` targets per read; empty unless the call selected.
+    pub fn sel(&self) -> &[Sel] {
+        #[cfg(gpu = "metal")]
+        {
+            self.dev.sel().as_chunks().0
+        }
+        #[cfg(not(gpu = "metal"))]
+        {
+            &self.host.2
+        }
+    }
+
+    /// One target count per read; empty unless the call selected.
+    pub fn nsel(&self) -> &[u32] {
+        #[cfg(gpu = "metal")]
+        {
+            self.dev.nsel()
+        }
+        #[cfg(not(gpu = "metal"))]
+        {
+            &self.host.3
         }
     }
 }
@@ -1833,8 +1873,9 @@ mod tests {
         }
         for perm in [false, true] {
             let gpu = KmerGpu::new(&t, perm).unwrap();
-            let (mut h, mut c) = (Vec::new(), Vec::new());
-            gpu.hits(&seq, &off, &mut h, &mut c).unwrap();
+            let mut out = BatchOut::default();
+            gpu.hits(&seq, &off, &mut out).unwrap();
+            let (h, c) = (out.hits(), out.counts());
             let mut on_cpu = 0;
             for (i, r) in reads.iter().enumerate() {
                 let mut w = Vec::new();

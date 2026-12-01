@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
-use salmon_infer::kmers::{Hit, KmerGpu, Sel, HITS_CAP, SEL_CAP, SEL_CPU, SEL_OVER};
+use salmon_infer::kmers::{BatchOut, Hit, KmerGpu, HITS_CAP, SEL_CAP, SEL_CPU, SEL_OVER};
 use salmon_map::sketch_hits::Selected;
 
 /// The device lookup, and each unitig's first base in piscem's SPSS plus the
@@ -59,11 +59,8 @@ impl<'a> GpuMap<'a> {
 pub(crate) struct BatchHits {
     seq: Vec<u8>,
     off: Vec<u32>,
-    hits: Vec<Hit>,
-    counts: Vec<u32>,
-    sel: Vec<Sel>,
-    nsel: Vec<u32>,
-    /// `sel`/`nsel` belong to this batch
+    out: BatchOut,
+    /// the selection belongs to this batch
     selected: bool,
 }
 
@@ -83,17 +80,9 @@ impl BatchHits {
         }
         self.selected = gpu.select;
         let run = if gpu.select {
-            gpu.gpu.hits_select(
-                &self.seq,
-                &self.off,
-                &mut self.hits,
-                &mut self.counts,
-                &mut self.sel,
-                &mut self.nsel,
-            )
+            gpu.gpu.hits_select(&self.seq, &self.off, &mut self.out)
         } else {
-            gpu.gpu
-                .hits(&self.seq, &self.off, &mut self.hits, &mut self.counts)
+            gpu.gpu.hits(&self.seq, &self.off, &mut self.out)
         };
         match run {
             Ok(()) => {
@@ -112,18 +101,18 @@ impl BatchHits {
     /// Read `i`'s hits, `None` when it had more than the GPU kept or met one
     /// of sshash's heavy buckets.
     pub fn read(&self, i: usize) -> Option<&[Hit]> {
-        let n = self.counts[i] as usize;
-        (n <= HITS_CAP).then(|| &self.hits[i * HITS_CAP..i * HITS_CAP + n])
+        let n = self.out.counts()[i] as usize;
+        (n <= HITS_CAP).then(|| &self.out.hits()[i * HITS_CAP..i * HITS_CAP + n])
     }
 
     /// Read `i`'s targets as the device selected them, `None` when the
     /// replay (or the CPU) must map it.
     pub fn selected(&self, i: usize) -> Option<Selected<'_>> {
-        let n = *self.nsel.get(i).filter(|_| self.selected)?;
+        let n = *self.out.nsel().get(i).filter(|_| self.selected)?;
         (n != SEL_CPU).then(|| {
-            let s = &self.sel[i * SEL_CAP..];
+            let s = &self.out.sel()[i * SEL_CAP..];
             (
-                self.counts[i] > 0,
+                self.out.counts()[i] > 0,
                 (n != SEL_OVER).then(|| &s[..n as usize]),
             )
         })

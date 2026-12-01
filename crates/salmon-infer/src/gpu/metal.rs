@@ -665,10 +665,50 @@ pub(crate) struct KmerDevice {
     kstart: Buf,
     useq: Buf,
     prm: Buf,
-    /// Each `run`'s input and output buffers, kept for a later call: fresh
-    /// ones cost a page fault per page on first use, which on ERR188044 was
-    /// a quarter of the lookup's thread time.
-    scratch: std::sync::Mutex<Vec<[Option<Buf>; 6]>>,
+}
+
+/// One caller's input and output buffers, kept from one `run` to the next
+/// (fresh ones cost a page fault per page on first use, which on ERR188044
+/// was a quarter of the lookup's thread time), and its last results, read in
+/// place: the buffers are shared with the host.
+#[derive(Default)]
+pub(crate) struct KmerScratch {
+    /// reads, offsets, hits, counts, selected targets, target counts
+    bufs: [Option<Buf>; 6],
+    /// reads of the last successful `run`, 0 after a failed one
+    n: usize,
+    /// that `run` selected
+    sel: bool,
+}
+
+// SAFETY: MTLBuffer is thread-safe in Metal, and only the owner's `run`
+// (`&mut self`) writes these.
+unsafe impl Send for KmerScratch {}
+
+impl KmerScratch {
+    fn u32s(&self, slot: usize, len: usize) -> &[u32] {
+        match &self.bufs[slot] {
+            // SAFETY: `run` sized this shared-storage buffer for `n` reads
+            // before it set `n`, the GPU work on it has completed, and the
+            // next `run` needs `&mut self`.
+            Some(b) if len > 0 => unsafe {
+                std::slice::from_raw_parts(b.contents().as_ptr().cast::<u32>(), len)
+            },
+            _ => &[],
+        }
+    }
+    pub(crate) fn hits(&self) -> &[u32] {
+        self.u32s(2, self.n * HITS_CAP * 3)
+    }
+    pub(crate) fn counts(&self) -> &[u32] {
+        self.u32s(3, self.n)
+    }
+    pub(crate) fn sel(&self) -> &[u32] {
+        self.u32s(4, if self.sel { self.n * SEL_CAP * 3 } else { 0 })
+    }
+    pub(crate) fn nsel(&self) -> &[u32] {
+        self.u32s(5, if self.sel { self.n } else { 0 })
+    }
 }
 
 // SAFETY: MTLDevice, MTLCommandQueue, MTLComputePipelineState and MTLBuffer
@@ -711,7 +751,6 @@ impl KmerDevice {
                 kstart,
                 useq,
                 prm: prm_b,
-                scratch: Default::default(),
                 dev,
             })
         })
@@ -743,26 +782,30 @@ impl KmerDevice {
         })
     }
 
-    /// See `KmerGpu::hits` and `KmerGpu::hits_select` (`sel`); every output
-    /// is already sized.
+    /// See `KmerGpu::hits` and `KmerGpu::hits_select` (`select`); the
+    /// results stay in `out`.
     pub(crate) fn run(
         &self,
         seq: &[u8],
         off: &[u32],
-        hits: &mut [u32],
-        counts: &mut [u32],
-        mut sel: Option<(&mut [u32], &mut [u32])>,
+        select: bool,
+        out: &mut KmerScratch,
     ) -> Result<(), String> {
+        let reads = off.len().saturating_sub(1);
+        // a failed call leaves no results to read
+        out.n = 0;
+        if reads == 0 {
+            return Ok(());
+        }
         autoreleasepool(|_| {
-            let n = counts.len() as u32;
+            let n = reads as u32;
             // every kernel writes each read's count and only the prefix it
             // counts is read, so a reused buffer needs no clearing
-            let mut scratch = self.scratch.lock().unwrap().pop().unwrap_or_default();
-            let [seq_s, off_s, hits_s, counts_s, s_s, ns_s] = &mut scratch;
+            let [seq_s, off_s, hits_s, counts_s, s_s, ns_s] = &mut out.bufs;
             let seq_b = fit_with(&self.dev, seq_s, seq)?;
             let off_b = fit_with(&self.dev, off_s, off)?;
-            let hits_b = fit(&self.dev, hits_s, hits.len() * 4)?;
-            let counts_b = fit(&self.dev, counts_s, counts.len() * 4)?;
+            let hits_b = fit(&self.dev, hits_s, reads * HITS_CAP * 12)?;
+            let counts_b = fit(&self.dev, counts_s, reads * 4)?;
             let cb = self
                 .queue
                 .commandBuffer()
@@ -783,11 +826,11 @@ impl KmerDevice {
             ];
             dispatch(&enc, &self.pso, &bufs, n);
             // the default (serial) encoder runs this after the lookup
-            let sel_bufs = match (&sel, &self.occ) {
-                (Some((s, ns)), Some([occ_off, occ_ent, sp])) => {
+            match (select, &self.occ) {
+                (true, Some([occ_off, occ_ent, sp])) => {
                     let (s_b, ns_b) = (
-                        fit(&self.dev, s_s, s.len() * 4)?,
-                        fit(&self.dev, ns_s, ns.len() * 4)?,
+                        fit(&self.dev, s_s, reads * SEL_CAP * 12)?,
+                        fit(&self.dev, ns_s, reads * 4)?,
                     );
                     let bufs = [
                         off_b,
@@ -805,11 +848,10 @@ impl KmerDevice {
                         ns_b,
                     ];
                     dispatch_lanes(&enc, &self.sel_pso, &bufs, n, 32);
-                    Some((s_b, ns_b))
                 }
-                (Some(_), None) => return Err("no occurrence lists on the device".into()),
-                _ => None,
-            };
+                (true, None) => return Err("no occurrence lists on the device".into()),
+                _ => {}
+            }
             enc.endEncoding();
             cb.commit();
             cb.waitUntilCompleted();
@@ -819,33 +861,8 @@ impl KmerDevice {
                     .map(describe)
                     .unwrap_or_else(|| "Metal command buffer failed".to_string()));
             }
-            // SAFETY: a shared-storage buffer of `out`'s length (`out_buffer`),
-            // and the GPU work on it has completed.
-            let src = |b: &Buf, out: &[u32]| unsafe {
-                std::slice::from_raw_parts(b.contents().as_ptr().cast::<u32>(), out.len())
-            };
-            // each read's written prefix only (`w` u32s per entry, `cap`
-            // entries per read): the rest of a row is never read
-            let rows = |b: &Buf, out: &mut [u32], cap: usize, w: usize, len: &[u32]| {
-                let src = src(b, out);
-                for (i, &c) in len.iter().enumerate() {
-                    let r = i * cap * w..i * cap * w + (c as usize).min(cap) * w;
-                    out[r.clone()].copy_from_slice(&src[r]);
-                }
-            };
-            counts.copy_from_slice(src(counts_b, counts));
-            rows(hits_b, hits, HITS_CAP, 3, counts);
-            if let (Some((s, ns)), Some((s_b, ns_b))) = (sel.as_mut(), sel_bufs) {
-                ns.copy_from_slice(src(ns_b, ns));
-                // `SEL_CPU`/`SEL_OVER` exceed the cap: nothing to copy
-                let ns: &[u32] = ns;
-                let keep: Vec<u32> = ns
-                    .iter()
-                    .map(|&c| if c as usize > SEL_CAP { 0 } else { c })
-                    .collect();
-                rows(s_b, s, SEL_CAP, 3, &keep);
-            }
-            self.scratch.lock().unwrap().push(scratch);
+            out.n = reads;
+            out.sel = select;
             Ok(())
         })
     }
