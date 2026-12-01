@@ -7,8 +7,8 @@ use piscem_rs::mapping::hit_searcher::{HitSearcher, SkippingStrategy};
 use piscem_rs::mapping::streaming_query::PiscemStreamingQuery;
 use salmon_index::{build, IndexBuildOptions, SalmonIndex};
 use salmon_infer::kmers::{
-    select_ref, Hit, KmerGpu, KmerTable, Occurrences, Sel, HEAVY_BUCKET, HITS_CAP, SEL_CAP,
-    SEL_CPU, SEL_OVER,
+    select_ref, BatchOut, Hit, KmerGpu, KmerTable, Occurrences, Sel, HEAVY_BUCKET, HITS_CAP,
+    SEL_CAP, SEL_CPU, SEL_OVER,
 };
 use salmon_map::sketch_hits::{
     kept, map_read_pair_hits_into, map_read_pair_selected_into, map_single_read_hits_into,
@@ -372,11 +372,12 @@ fn hits_path_maps_like_piscem_strict() {
                 r => r.expect("upload"),
             };
             gpu.warm_up(t);
-            let (mut h, mut c) = (Vec::new(), Vec::new());
-            match gpu.hits(&seq, &off, &mut h, &mut c) {
+            let mut out = BatchOut::default();
+            match gpu.hits(&seq, &off, &mut out) {
                 Err(e) if hang(&e) => continue,
                 r => r.expect("kernel"),
             }
+            let (h, c) = (out.hits(), out.counts());
             let mut on_cpu = 0;
             for i in 0..off.len() - 1 {
                 h1.clear();
@@ -410,9 +411,9 @@ fn hits_path_maps_like_piscem_strict() {
                     eprintln!("{name}: selection kernel skipped ({e})");
                     break;
                 }
-                let (mut sel, mut nsel) = (Vec::new(), Vec::new());
-                gpu.hits_select(&seq, &off, &mut h, &mut c, &mut sel, &mut nsel)
+                gpu.hits_select(&seq, &off, &mut out)
                     .expect("selection kernel");
+                let (h, c, sel, nsel) = (out.hits(), out.counts(), out.sel(), out.nsel());
                 let mut seen = [0usize; 3];
                 for i in 0..off.len() - 1 {
                     if c[i] as usize > HITS_CAP {
