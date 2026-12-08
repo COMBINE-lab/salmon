@@ -1569,11 +1569,18 @@ fn apply_bias_correction(
             if tid >= num_targets || alphas[tid] < 1e-8 {
                 return;
             }
-            let s = &ref_bytes[tid];
+            // Positional bias reads only the length, so a positional-only run
+            // loads no sequences and takes it from the header. With sequences
+            // loaded, a transcript missing from `-t` has none and stays at 0.
+            let s = ref_bytes.get(tid).unwrap_or(&[]);
+            let rl = if ref_bytes.is_empty() {
+                lengths[tid] as usize
+            } else {
+                s.len()
+            };
             let pos_vecs: Option<(Vec<f64>, Vec<f64>)> =
                 pos_models.as_ref().map(|(ofw, orc, efw, erc)| {
                     let lc = length_class.expect("positional bias requires length classes")[tid];
-                    let rl = s.len();
                     let (mut o5, mut e5) = (vec![0.0; rl], vec![0.0; rl]);
                     let (mut o3, mut e3) = (vec![0.0; rl], vec![0.0; rl]);
                     ofw[lc].project_weights(&mut o5);
@@ -1593,7 +1600,7 @@ fn apply_bias_correction(
                     .map(|(pf, pr)| (pf.as_slice(), pr.as_slice())),
             };
             *eff_length = salmon_model::corrected_effective_length_full(
-                s.len(),
+                rl,
                 &fld_cdf,
                 fld_low,
                 fld_high,

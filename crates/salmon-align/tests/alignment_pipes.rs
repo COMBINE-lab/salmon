@@ -157,6 +157,7 @@ fn projected(input: &Path, gtf: &Path, out: &Path, lib: &str) -> (Vec<u8>, Vec<u
             lib_type: lib.clone(),
             junc_miss_discount: None,
             bias: false,
+            needs_ref_seqs: false,
             fld_mean: 250.0,
             fld_sd: 25.0,
             fld_max: 1000,

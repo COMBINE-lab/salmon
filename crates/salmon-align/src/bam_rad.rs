@@ -132,10 +132,15 @@ pub fn write_alignment_rad(
 
     // Reference sequences for the error model: supplied index sequences take
     // precedence, else load the `-t` FASTA (mirrors `quantify_rad`). Absent ⇒ no
-    // error model (the MVP AS-score path).
+    // error model (the MVP AS-score path). Only the error model reads them here
+    // (bias loads its own when the RAD is quantified), so without it `-t` is
+    // not loaded at all.
     // borrowed when the caller supplies them: a copy would hold every base twice
+    let wants_error_model = opts.deterministic_error_model && !opts.no_error_model;
     let loaded;
-    let ref_bytes: Option<&salmon_core::RefSeqs> = if let Some(rs) = &opts.ref_seqs {
+    let ref_bytes: Option<&salmon_core::RefSeqs> = if !wants_error_model {
+        None
+    } else if let Some(rs) = &opts.ref_seqs {
         Some(rs)
     } else if let Some(t) = &opts.transcripts {
         loaded = salmon_core::RefSeqs::from_sequences(load_ref_bytes(t, &names, &lengths)?);
@@ -147,14 +152,13 @@ pub fn write_alignment_rad(
     // by default: across every truth-bearing benchmark (uniform + realistic
     // Illumina errors, 50/76 bp) AS scoring is at least as accurate, and it runs a
     // single BAM pass instead of two. See the deterministic-error-model notes.
-    if opts.deterministic_error_model && ref_bytes.is_none() {
+    if opts.deterministic_error_model && opts.ref_seqs.is_none() && opts.transcripts.is_none() {
         tracing::warn!(
             "--errorModel needs a transcriptome (-t / index sequences) to train against; \
              none provided, scoring by the BAM AS tag instead"
         );
     }
-    let use_error_model =
-        opts.deterministic_error_model && ref_bytes.is_some() && !opts.no_error_model;
+    let use_error_model = wants_error_model && ref_bytes.is_some();
     // The one path that reads the records twice (train, then score), so the one
     // that cannot take a pipe.
     if use_error_model {
