@@ -113,7 +113,17 @@ same index, input and options write the same file. Everything upstream of the
 EM is integer-accumulated (see below), and the EM's parallel work is split into
 shards whose number and boundaries depend only on the data, never on `-p`, and
 whose results are reduced in a fixed order; the thread pool only decides which
-thread runs which shard. Since **2.6.0 this is how salmon quantifies by default** — a plain run brings
+thread runs which shard.
+
+The guarantee covers the quantification results — `quant.sf`, the bootstrap
+and Gibbs replicates, and the fitted fragment-length and bias models — for the
+same salmon binary, platform and index. It does not cover the order of records
+in mapping output: `--writeMappings`/`--writeBam` records and the chunks of a
+`--writeRad` file are written as worker threads finish, so their order varies
+with `-p` while the records themselves do not. The timing fields in
+`meta_info.json` vary from run to run as well.
+
+Since **2.6.0 this is how salmon quantifies by default** — a plain run brings
 the same guarantee to FASTQ input directly:
 
 ```sh
@@ -159,13 +169,7 @@ than sorting records:
 `--deterministic` works with bias correction and does **not** require `-t`: the
 reference sequences for the second pass are taken from the index.
 
-:::note
-The only output difference from a non-deterministic run is in the bias models'
-last digits (the fixed-point accumulation removes a thread-count-dependent
-rounding wobble). Absolute accuracy versus ground truth is unchanged.
-:::
-
-### Deterministic alignment mode (`-a --deterministic`)
+### Deterministic alignment mode (`-a`)
 
 The same two-phase flow is how **alignment mode** quantifies a name-grouped
 transcriptome BAM (it is the only `-a` path since 2.12.0; `--deterministic` is
