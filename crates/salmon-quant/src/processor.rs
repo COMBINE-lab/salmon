@@ -164,7 +164,8 @@ pub(crate) struct Shared<'a> {
 /// is invisible at low thread counts. Accumulating privately and merging once
 /// per thread is the same pattern the bias models already use.
 ///
-/// `processed` alone merges once per batch, so the progress display stays live.
+/// `processed` and `mapped` merge once per batch instead, so the progress
+/// display stays live.
 #[derive(Default)]
 pub(crate) struct Counters {
     pub processed: u64,
