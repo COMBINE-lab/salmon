@@ -391,14 +391,12 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
     let start_time = asctime_now();
     let run_timer = std::time::Instant::now();
     let mut timer = PhaseTimer::new();
-    // The raw reference nucleotides are only needed for selective-alignment
-    // extension (non-sketch mapping) and for sequence-dependent bias correction
-    // (seq/GC; positional bias is sequence-free). In sketch mode without seq/GC
-    // bias we can skip loading them entirely — with a genome decoy this is a
-    // multi-GB resident-memory saving.
-    // Mapping only reads short windows, so it holds them at two bits per
-    // base; the bias models read whole transcripts as bytes, but only when
-    // the RAD is quantified, from a load of their own.
+    // The mapping pass reads reference nucleotides only for selective-alignment
+    // extension, and only in short windows, so it holds them at two bits per
+    // base; sketch mode reads none and skips the load entirely (with a genome
+    // decoy, a multi-GB resident-memory saving). Seq/GC bias read whole
+    // transcripts as bytes, but only when the RAD is quantified, from a load
+    // of their own.
     let refseq_load = if !opts.sketch {
         RefseqLoad::Packed
     } else {
