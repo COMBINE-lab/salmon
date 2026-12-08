@@ -419,8 +419,8 @@ fn compute_ref_hashes(
 ) -> Result<RefHashes> {
     let mut digests = RefDigests::default();
     for path in transcripts {
-        let mut reader = needletail::parse_fastx_file(path)
-            .with_context(|| format!("opening {} for hashing", path.display()))?;
+        let mut reader =
+            needletail::parse_fastx_file(path).map_err(|e| fasta_open_error(e, path))?;
         while let Some(rec) = reader.next() {
             let rec = rec.context("reading FASTA record for hashing")?;
             // Header up to the first ' '/'\t' (and first '|' under --gencode).
@@ -702,6 +702,17 @@ fn preprocess_fasta(
                 // without --keepDuplicates the duplicate is additionally dropped
                 // (collapsed onto the first occurrence).
                 let pure_acgt = is_pure_acgt(&orig);
+                // A `;` line after a record (an old-style FASTA comment) is
+                // read as more of that record's sequence, where it would become
+                // random bases. Refuse it instead.
+                if !pure_acgt && orig.contains(&b';') {
+                    anyhow::bail!(
+                        "reference {:?} contains ';', most likely from a ';' comment line \
+                         in the FASTA input, which salmon does not support; remove such \
+                         lines first (for example with `grep -v '^;'`)",
+                        String::from_utf8_lossy(name)
+                    );
+                }
                 if pure_acgt {
                     let digest = xxhash_rust::xxh3::xxh3_128(&orig);
                     if let Some(retained_name) = seen.get(&digest) {
@@ -877,6 +888,24 @@ fn is_pure_acgt(seq: &[u8]) -> bool {
 /// only buffer more decoded data ahead of it.
 const MAX_DECODE_THREADS: usize = 4;
 
+/// The error for a reference FASTA needletail refused to open.
+///
+/// needletail picks FASTA or FASTQ from the first byte and rejects anything
+/// else. A leading `;` is an old-style FASTA comment line, which salmon does
+/// not read; its bare parser message ("Expected '@' or '>' ... found ';'")
+/// does not say so, or how to fix the file, so say both.
+fn fasta_open_error(e: needletail::errors::ParseError, path: &Path) -> anyhow::Error {
+    if e.kind == needletail::errors::ParseErrorKind::UnknownFormat && e.msg.contains("found ';'") {
+        anyhow::anyhow!(
+            "{} begins with ';' comment lines, which salmon does not support in FASTA \
+             input; remove them first (for example with `grep -v '^;'`)",
+            path.display()
+        )
+    } else {
+        anyhow::Error::new(e).context(format!("opening {}", path.display()))
+    }
+}
+
 /// Open a FASTA (optionally gzipped) for record-by-record reading.
 ///
 /// A gzipped regular file is decoded in parallel (up to `threads` workers, at
@@ -892,8 +921,7 @@ fn open_fasta(path: &Path, threads: usize) -> Result<Box<dyn needletail::FastxRe
     if !path.metadata().is_ok_and(|m| m.is_file()) {
         let file =
             std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        return needletail::parse_fastx_reader(file)
-            .with_context(|| format!("opening {}", path.display()));
+        return needletail::parse_fastx_reader(file).map_err(|e| fasta_open_error(e, path));
     }
     let mut magic = [0u8; 2];
     let gzipped = std::fs::File::open(path)
@@ -912,7 +940,7 @@ fn open_fasta(path: &Path, threads: usize) -> Result<Box<dyn needletail::FastxRe
     } else {
         needletail::parse_fastx_file(path)
     };
-    reader.with_context(|| format!("opening {}", path.display()))
+    reader.map_err(|e| fasta_open_error(e, path))
 }
 
 /// The reference sequence store (`refseq.bin`) as staged during preprocessing,
@@ -1521,8 +1549,8 @@ fn write_refseq_store(dir: &Path, transcripts: &[PathBuf], idx: &ReferenceIndex)
     // handled at every comparison.
     let mut by_name: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
     for fasta in transcripts {
-        let mut reader = needletail::parse_fastx_file(fasta)
-            .with_context(|| format!("opening {}", fasta.display()))?;
+        let mut reader =
+            needletail::parse_fastx_file(fasta).map_err(|e| fasta_open_error(e, fasta))?;
         while let Some(rec) = reader.next() {
             let rec = rec.with_context(|| format!("reading {}", fasta.display()))?;
             let name = header_name(rec.id()).to_vec();
@@ -2000,6 +2028,46 @@ mod tests {
             let err = build(&opts).map(|_| ()).unwrap_err();
             let msg = format!("{err:#}");
             assert!(msg.contains("\"t1\""), "{msg}");
+        }
+    }
+
+    /// A FASTA that starts with `;` comment lines is refused with a message
+    /// that names the comment lines and how to remove them, not the parser's
+    /// bare "expected '>'".
+    #[test]
+    fn leading_comment_lines_are_named_in_the_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = write_fasta(tmp.path());
+        let fasta = tmp.path().join("commented.fa");
+        let body = std::fs::read_to_string(&plain).unwrap();
+        std::fs::write(&fasta, format!(";~title: example\n;~version: 1\n{body}")).unwrap();
+        let mut opts = IndexBuildOptions::new(vec![fasta], tmp.path().join("idx"));
+        opts.threads = 1;
+        let err = format!("{:#}", build(&opts).unwrap_err());
+        assert!(err.contains("begins with ';' comment lines"), "{err}");
+        assert!(err.contains("grep -v '^;'"), "{err}");
+    }
+
+    /// A `;` line after a record is read as more of its sequence. It must be
+    /// refused, naming the record, rather than turned into random bases — in a
+    /// transcript or in a decoy.
+    #[test]
+    fn a_comment_line_inside_a_record_is_refused() {
+        for decoy in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let plain = write_fasta(tmp.path());
+            let body = std::fs::read_to_string(&plain).unwrap();
+            let fasta = tmp.path().join("commented.fa");
+            std::fs::write(&fasta, body.replace(">t3", "; between records\n>t3")).unwrap();
+            let mut opts = IndexBuildOptions::new(vec![fasta], tmp.path().join("idx"));
+            opts.threads = 1;
+            if decoy {
+                let decoys = tmp.path().join("decoys.txt");
+                std::fs::write(&decoys, "t2\nt3\n").unwrap();
+                opts.decoys = Some(decoys);
+            }
+            let err = format!("{:#}", build(&opts).unwrap_err());
+            assert!(err.contains("\"t2\" contains ';'"), "decoy={decoy}: {err}");
         }
     }
 
