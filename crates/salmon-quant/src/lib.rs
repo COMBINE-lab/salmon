@@ -788,9 +788,9 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
     // worker references to `rad_writer` are already dropped; it sits idle until
     // then.
 
-    // Write aux_info/unmapped_names.txt ("<name> <status>" per line; the port maps
-    // unmapped fragments as "u" — orphan/decoy sub-codes await mapper-reason
-    // reporting, tracked with the *_vm counters).
+    // Close aux_info/unmapped_names.txt ("<name> <status>" per line: `u` unmapped,
+    // `d` decoy-dominated, `m1`/`m2`/`m12` paired-end orphans; see
+    // `processor::unmapped_status`).
     // Every worker has joined, so nothing more will be written: flush and close.
     if let Some(collector) = unmapped_collector {
         collector

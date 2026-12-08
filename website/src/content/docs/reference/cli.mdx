@@ -197,7 +197,7 @@ See the [RAD I/O & deterministic quantification](../../guides/rad-and-determinis
 | Option | Description |
 | --- | --- |
 | `--dumpEq` / `--dumpEqWeights` | Dump equivalence classes (with weights). |
-| `--writeUnmappedNames` | Write unmapped fragment names. |
+| `--writeUnmappedNames` | Write `aux_info/unmapped_names.txt`: the names of fragments that did not map, or mapped only as orphans, each with a status code (`u` unmapped, `d` decoy-dominated, `m1`/`m2`/`m12` paired-end orphans). Reads mode only. |
 | `-z, --writeMappings <FILE>` | Write per-mapping SAM records. `--writeSam` is an alias. |
 | `--writeBam <FILE>` | Write the same per-mapping records as BGZF-compressed BAM. Mutually exclusive with `--writeMappings`/`--writeSam`; records for a fragment are contiguous, but no other order is imposed. |
 | `--bamCompressThreads <N>` | BGZF compression workers for `--writeBam`. Defaults to about one per 3 mapping threads (at most 8), which balances compression against record production; see [Record order](../output-formats/#record-order). |

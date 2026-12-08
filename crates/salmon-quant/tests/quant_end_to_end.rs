@@ -1052,15 +1052,26 @@ fn mates_orphaning_to_different_transcripts_are_one_orphan_fragment() {
     build(&bopts).expect("build index");
 
     let out = dir.join("quant");
-    let mut opts = QuantOptions::new(idx_dir, out);
+    let mut opts = QuantOptions::new(idx_dir, out.clone());
     opts.mates1 = vec![r1p];
     opts.mates2 = vec![r2p];
     opts.lib_type = "IU".to_string();
     opts.num_threads = 1;
+    opts.write_unmapped_names = true;
 
     // The assertion fires during `record`, so reaching a result at all is the
     // regression check in a debug build.
     let res = quantify_two_phase(&opts).expect("quantify must not abort on mixed-orphan fragments");
+
+    // Both mates placed, never as a pair: `--writeUnmappedNames` lists every
+    // fragment as `m12`, not as `m1` or `m2` after whichever mapping sorts first.
+    let names = std::fs::read_to_string(out.join("aux_info").join("unmapped_names.txt")).unwrap();
+    assert_eq!(names.lines().count(), N, "every fragment is listed");
+    assert!(
+        names.lines().all(|l| l.ends_with(" m12")),
+        "every fragment is a both-mates orphan: {:?}",
+        names.lines().find(|l| !l.ends_with(" m12"))
+    );
 
     // Every fragment placed, and each counts once — as an orphan, not a pair.
     assert_eq!(
@@ -1159,6 +1170,168 @@ fn write_unmapped_names_lists_exactly_the_unmapped_fragments() {
         got, want,
         "unmapped_names.txt must list exactly the foreign fragments"
     );
+}
+
+/// `--writeUnmappedNames` gives each listed fragment the status salmon's docs
+/// describe (#1392): `d` for decoy-dominated fragments, `m1`/`m2` for orphans
+/// whose mate 1 / mate 2 alone placed, `u` for fragments that hit nothing. Pairs
+/// that map concordantly are not listed.
+///
+/// A decoy-aware index holds two transcripts and a decoy carrying a copy of part
+/// of T1 with 5% substitutions. Five groups of 200 pairs, told apart by id range:
+/// both mates on a transcript, both mates from the decoy copy, mate 1 on T1 with
+/// a random mate 2, the reverse, and both mates random. In single-end mode the
+/// orphan groups reduce to mate 1 alone: mapped (`left`, not listed) or not
+/// (`right`, `u`).
+#[test]
+fn write_unmapped_names_reports_decoy_and_orphan_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let t1 = gen_seq(2000, 11);
+    let t2 = gen_seq(1500, 22);
+    // The decoy copy of T1[500..1500]: every 20th base substituted, 5%.
+    let mut para = t1[500..1500].to_vec();
+    for (i, b) in para.iter_mut().enumerate() {
+        if i % 20 == 7 {
+            *b = match *b {
+                b'A' => b'C',
+                b'C' => b'G',
+                b'G' => b'T',
+                _ => b'A',
+            };
+        }
+    }
+    let chr = [gen_seq(2000, 33), para.clone(), gen_seq(2000, 44)].concat();
+    let fasta = dir.join("gentrome.fa");
+    {
+        let mut fa = std::fs::File::create(&fasta).unwrap();
+        for (name, seq) in [("T1", &t1), ("T2", &t2), ("chr1", &chr)] {
+            writeln!(fa, ">{name}").unwrap();
+            fa.write_all(seq).unwrap();
+            writeln!(fa).unwrap();
+        }
+    }
+    let decoys = dir.join("decoys.txt");
+    std::fs::write(&decoys, "chr1\n").unwrap();
+
+    // A 250-nt fragment of `s`: mate 1 forward from its start, mate 2 the reverse
+    // complement of its end (an inward pair).
+    let frag = |s: &[u8], i: usize| {
+        let p = (i * 7) % (s.len() - 250);
+        (
+            s[p..p + READ_LEN].to_vec(),
+            revcomp(&s[p + 250 - READ_LEN..p + 250]),
+        )
+    };
+    let random = |i: usize| gen_seq(READ_LEN, 1_000_000 + i as u64);
+    const N: usize = 200;
+    // (group, first id); ids are `first + i`.
+    const GROUPS: [(&str, usize); 5] = [
+        ("tx", 0),
+        ("decoy", 10_000),
+        ("left", 20_000),
+        ("right", 30_000),
+        ("random", 40_000),
+    ];
+    let r1p = dir.join("reads_1.fq");
+    let r2p = dir.join("reads_2.fq");
+    let mut w = FastqWriters {
+        r1: std::io::BufWriter::new(std::fs::File::create(&r1p).unwrap()),
+        r2: std::io::BufWriter::new(std::fs::File::create(&r2p).unwrap()),
+    };
+    for (g, first) in GROUPS {
+        for i in 0..N {
+            let (s1, s2) = match g {
+                "tx" => frag(if i % 2 == 0 { &t1 } else { &t2 }, i),
+                "decoy" => frag(&para, i),
+                "left" => (frag(&t1, i).0, random(2 * i)),
+                "right" => (random(2 * i), frag(&t1, i).1),
+                _ => (random(2 * i), random(2 * i + 1)),
+            };
+            w.write_pair(first + i, &s1, &s2);
+        }
+    }
+    w.r1.flush().unwrap();
+    w.r2.flush().unwrap();
+    drop(w);
+
+    let idx_dir = dir.join("idx");
+    let mut bopts = IndexBuildOptions::new(vec![fasta], idx_dir.clone());
+    bopts.threads = 1;
+    bopts.decoys = Some(decoys);
+    build(&bopts).expect("build decoy-aware index");
+
+    let group_of = |name: &str| {
+        let id: usize = name
+            .trim_start_matches('r')
+            .split('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        GROUPS
+            .iter()
+            .rev()
+            .find(|&&(_, first)| id >= first)
+            .unwrap()
+            .0
+    };
+    // Lines by (group, status), and `num_decoy_fragments` from meta_info.json.
+    let run = |name: &str, paired: bool| {
+        let out = dir.join(name);
+        let mut opts = QuantOptions::new(idx_dir.clone(), out.clone());
+        if paired {
+            opts.mates1 = vec![r1p.clone()];
+            opts.mates2 = vec![r2p.clone()];
+            opts.lib_type = "IU".to_string();
+        } else {
+            opts.unmated = vec![r1p.clone()];
+            opts.lib_type = "U".to_string();
+        }
+        opts.num_threads = 2;
+        opts.write_unmapped_names = true;
+        quantify_two_phase(&opts).expect("quantify");
+        let txt = std::fs::read_to_string(out.join("aux_info").join("unmapped_names.txt")).unwrap();
+        let mut tally: std::collections::BTreeMap<(String, String), usize> = Default::default();
+        for l in txt.lines() {
+            let (n, status) = l.rsplit_once(' ').unwrap();
+            *tally
+                .entry((group_of(n).to_string(), status.to_string()))
+                .or_default() += 1;
+        }
+        let meta: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(out.join("aux_info").join("meta_info.json")).unwrap(),
+        )
+        .unwrap();
+        (tally, meta["num_decoy_fragments"].as_u64().unwrap())
+    };
+    let expect = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|&(g, s)| ((g.to_string(), s.to_string()), N))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+
+    let (pe, pe_decoys) = run("pe", true);
+    assert_eq!(
+        pe,
+        expect(&[
+            ("decoy", "d"),
+            ("left", "m1"),
+            ("random", "u"),
+            ("right", "m2")
+        ]),
+        "paired-end statuses by group"
+    );
+    assert_eq!(pe_decoys, N as u64, "`d` lines match num_decoy_fragments");
+
+    let (se, se_decoys) = run("se", false);
+    assert_eq!(
+        se,
+        expect(&[("decoy", "d"), ("random", "u"), ("right", "u")]),
+        "single-end statuses by group"
+    );
+    assert_eq!(se_decoys, N as u64, "`d` lines match num_decoy_fragments");
 }
 
 /// Regression test for #1136: sketch mode must apply the same strand-

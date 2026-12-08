@@ -59,7 +59,7 @@ misbehaves.
 | `--numBootstraps`, `--numGibbsSamples`, `--thinningFactor` | ✅ | |
 | `--vbPrior`, `--perTranscriptPrior`, `--perNucleotidePrior` | ✅ | |
 | `--rangeFactorizationBins`, `--incompatPrior`, `--sigDigits` | ✅ | |
-| `--dumpEq`, `--dumpEqWeights`, `--writeUnmappedNames` | ✅ | The eq dumps come from the pass that builds the classes, so they work in every RAD-based mode (the default reads and `-a` paths, and `--rad`). `--writeUnmappedNames` is reads-mode only: it warns and is ignored under `-a`/`--rad`, where salmon never sees the unmapped reads. |
+| `--dumpEq`, `--dumpEqWeights`, `--writeUnmappedNames` | ✅ | The eq dumps come from the pass that builds the classes, so they work in every RAD-based mode (the default reads and `-a` paths, and `--rad`). `--writeUnmappedNames` writes salmon's status codes (`u`, `d`, `m1`/`m2`/`m12`; salmon 2.12 and earlier wrote every line as `u` and left orphans out, #1392) and is reads-mode only: it warns and is ignored under `-a`/`--rad`, where salmon never sees the unmapped reads. |
 | `--initUniform` | ✅ | Accepted no-op: every EM starts uniform. |
 | `--skipQuant` | ✅ | Skips EM + Gibbs/bootstrap + quant.sf; still emits eq-classes/metadata. |
 | `-g/--geneMap`, `--genes` | ✅ | Gene-level aggregation. Rust also adds `--ignoreTxVersion` (no C++ equivalent) for Ensembl cDNA + GTF identifier mismatches. |

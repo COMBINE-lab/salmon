@@ -33,6 +33,7 @@ gzip streams; "uncompressed payload" describes the bytes *after* gunzip.
     ├── ambig_info.tsv             (C++-compatible)   TSV
     ├── fld.gz                     (Rust format)      gzip → i32[]
     ├── eq_classes.txt.gz          (C++-compatible)   gzip → text   [--dumpEq]
+    ├── unmapped_names.txt         (C++-compatible)   text          [--writeUnmappedNames]
     ├── observed_bias.gz           (Rust format)      gzip → i32[]  [legacy stub]
     ├── observed_bias_3p.gz        (Rust format)      gzip → i32[]  [legacy stub]
     ├── expected_bias.gz           (Rust format)      gzip → f64[]  [legacy stub]
@@ -221,6 +222,26 @@ num_eq_classes
   the count: `groupSize` TAB `tid_0 … tid_{g-1}` TAB `w_0 … w_{g-1}` TAB `count`.
 
 Transcript ids index into the name list above.
+
+### `aux_info/unmapped_names.txt` — fragments that did not map normally (text) [--writeUnmappedNames]
+
+Only written with `--writeUnmappedNames`, and only in reads mode (under `-a` and
+`--rad` salmon never sees the unmapped reads, so the flag is ignored with a
+warning). One line per listed fragment, `<name> <status>`, where the name is the
+read id up to its first whitespace (mate 1's id for a pair). Lines are in no
+particular order. Status codes:
+
+| Code | Meaning |
+| --- | --- |
+| `u` | No placement: nothing mapped, or the fragment mapped to more than `--maxReadOcc` places. |
+| `d` | Decoy-dominated: its best placement was on a decoy sequence, so it was discarded. These are exactly the fragments counted in `num_decoy_fragments` in `meta_info.json`. |
+| `m1` | Paired-end orphan: only mate 1 placed. |
+| `m2` | Paired-end orphan: only mate 2 placed. |
+| `m12` | Paired-end orphan on both sides: both mates placed, but never together as a concordant pair (for example mate 1 on one transcript and mate 2 on another). |
+
+Fragments that map as concordant pairs, and single-end reads that map, are not
+listed. Orphans (`m1`, `m2`, `m12`) are quantified and counted in `num_mapped`.
+Salmon 2.12 and earlier wrote every line as `u` and left orphans out (#1392).
 
 ### `aux_info/bootstrap/` — inferential replicates (gzip) [--numBootstraps / --numGibbsSamples]
 

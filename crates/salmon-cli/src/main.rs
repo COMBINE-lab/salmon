@@ -585,7 +585,9 @@ struct QuantArgs {
     /// Like --dumpEq, but also write per-transcript weights in each class.
     #[arg(long = "dumpEqWeights")]
     dump_eq_weights: bool,
-    /// Write the names of unmapped fragments to aux_info/unmapped_names.txt.
+    /// Write the names of unmapped fragments to aux_info/unmapped_names.txt,
+    /// each with a status: u (unmapped), d (decoy-dominated), m1/m2/m12
+    /// (paired-end orphans: mate 1, mate 2, or both placed but never as a pair).
     #[arg(long = "writeUnmappedNames")]
     write_unmapped_names: bool,
     /// Write per-mapping SAM records to this file (spoofed CIGAR, like salmon's

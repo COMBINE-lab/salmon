@@ -162,8 +162,10 @@ per-read mapping difference is **near one-directional**: Rust maps 62,812 reads
 C++ leaves fully unmapped (`u`), C++ maps only 154 Rust doesn't.
 
 > Note on comparison method: salmon's `unmapped_names.txt` is **not** the
-> complement of `num_mapped` — it lists orphan-half (`m1`/`m2`) and decoy (`d`)
-> reads too. The Rust port writes only fully-unmapped reads as `u`. Compare the
+> complement of `num_mapped` — it lists orphan-half (`m1`/`m2`/`m12`) and decoy
+> (`d`) fragments too. When this comparison was made, the Rust port wrote every
+> listed fragment as `u` and left orphans out (so decoy-dominated fragments were
+> also `u`); it now writes the same status codes (#1392). Compare the
 > **`u`-coded set** across tools, not the whole file.
 
 ## Full accounting of the 62.8k gap
