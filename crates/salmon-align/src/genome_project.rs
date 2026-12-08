@@ -72,8 +72,11 @@ pub struct GenomeProjectOptions {
     /// salmon library type string (resolved against the FLD-detected format)
     pub lib_type: String,
     pub junc_miss_discount: Option<f64>,
-    /// any of seq/GC/positional bias requested (drives the rough-EM + ref_seqs)
+    /// any of seq/GC/positional bias requested (drives the rough EM)
     pub bias: bool,
+    /// seq or GC bias requested: the only models that read transcript
+    /// sequences, so the only reason to reconstruct them from the genome
+    pub needs_ref_seqs: bool,
     pub fld_mean: f64,
     pub fld_sd: f64,
     pub fld_max: usize,
@@ -128,11 +131,12 @@ pub fn project_genome_bam_to_rad(
     let lengths: Vec<u32> = g2t.transcript_lengths().to_vec();
     let num_refs = names.len();
 
-    // Transcript sequences for bias (seq/GC/pos): reconstruct from the genome.
-    let ref_seqs = if opts.bias {
+    // Transcript sequences for seq/GC bias: reconstruct from the genome.
+    // Positional bias needs only the lengths, which the annotation gives.
+    let ref_seqs = if opts.needs_ref_seqs {
         let gfa = opts.genome_fasta.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
-                "bias correction in genome-projection mode needs --genome <FASTA> to reconstruct \
+                "--seqBias/--gcBias in genome-projection mode need --genome <FASTA> to reconstruct \
                  transcript sequences"
             )
         })?;

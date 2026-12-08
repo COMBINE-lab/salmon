@@ -1872,11 +1872,11 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
     let mut timer = PhaseTimer::new();
 
     // Bias correction is computed from the REFERENCE sequence at each fragment's
-    // RAD position (never the read bases). seq/GC need the reference bases;
-    // positional needs only lengths, but the shared correction tail folds all
-    // three over the reference, so `-t` (the transcriptome FASTA) is required for
-    // any bias model — as in reads/alignment mode. (Decoy filtering for piscem RAD
-    // without `-i` is still a separate follow-up.)
+    // RAD position (never the read bases). seq/GC need the reference bases, so
+    // `-t` (the transcriptome FASTA) is required for them — as in
+    // reads/alignment mode. Positional bias needs only the transcript lengths,
+    // which the RAD header carries, so it needs no sequences at all. (Decoy
+    // filtering for piscem RAD without `-i` is still a separate follow-up.)
     // Bias correction adjusts an effective length that --noLengthCorrection is
     // not computing, so the two cannot both apply; reads mode gates it the same
     // way (`salmon-quant/src/lib.rs`).
@@ -1887,7 +1887,8 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
     // typed. Name what the user did ask for (the bias flags) and what to add.
     let bias_on =
         (opts.seq_bias || opts.gc_bias || opts.pos_bias) && opts.length_correction().is_effective();
-    if bias_on && opts.ref_seqs.is_none() && opts.transcripts.is_none() {
+    let needs_ref_bytes = bias_on && (opts.seq_bias || opts.gc_bias);
+    if needs_ref_bytes && opts.ref_seqs.is_none() && opts.transcripts.is_none() {
         let mut requested = Vec::new();
         if opts.seq_bias {
             requested.push("--seqBias");
@@ -1895,11 +1896,8 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
         if opts.gc_bias {
             requested.push("--gcBias");
         }
-        if opts.pos_bias {
-            requested.push("--posBias");
-        }
         // "Bias correction (...)" rather than the bare flag list keeps the verb
-        // agreeing whether one bias flag was given or three.
+        // agreeing whether one bias flag was given or two.
         anyhow::bail!(
             "bias correction ({}) needs the reference sequences to model bias against, \
              and this run has none loaded. Pass `-t/--targets <transcripts.fasta>` (the \
@@ -2142,12 +2140,14 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
         salmon_infer::optimize(&c, num_refs, &ro, salmon_infer::EffLens::new(&eff_lengths)).alphas
     });
 
-    // Reference-derived inputs for bias correction (built only when a bias model
-    // is requested; mirrors alignment mode). Seq/GC need the transcript bytes; the
-    // GC store is a rank bitvector over the concatenated references; positional
-    // bias needs only the per-transcript length classes.
-    let ref_bytes: salmon_core::RefSeqs = if !bias_on {
-        salmon_core::RefSeqs::default()
+    // Reference-derived inputs for bias correction. Seq/GC need the transcript
+    // bytes (loaded only for them); the GC store is a rank bitvector over the
+    // concatenated references; positional bias needs only the per-transcript
+    // length classes, so a positional-only run holds no sequences.
+    // borrowed when the caller supplies them: a copy would hold every base twice
+    use std::borrow::Cow;
+    let ref_bytes: Cow<'_, salmon_core::RefSeqs> = if !needs_ref_bytes {
+        Cow::Owned(salmon_core::RefSeqs::default())
     } else if let Some(rs) = &opts.ref_seqs {
         // Sequences supplied directly (e.g. by `--deterministic`, from the index).
         // They are in transcript-id order, which is the RAD ref-name order.
@@ -2157,14 +2157,15 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
             rs.len(),
             names.len()
         );
-        rs.clone()
+        Cow::Borrowed(rs)
     } else {
-        salmon_core::RefSeqs::from_sequences(crate::load_ref_bytes(
+        Cow::Owned(salmon_core::RefSeqs::from_sequences(crate::load_ref_bytes(
             opts.transcripts.as_ref().unwrap(),
             &names,
             &lengths,
-        )?)
+        )?))
     };
+    let ref_bytes: &salmon_core::RefSeqs = &ref_bytes;
     let (gc_rank, gc_offsets): (Option<salmon_model::GcRank>, Vec<u64>) = if opts.gc_bias {
         // `RefSeqs` already holds exactly what the rank bitvector wants: the
         // references concatenated, plus their endpoints. Previously this rebuilt
@@ -2245,7 +2246,7 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
                 hard_filter: opts.hard_filter,
                 discard_orphans: opts.discard_orphans,
                 abundances: abund,
-                ref_bytes: &ref_bytes,
+                ref_bytes,
                 gc_store: &gc_store,
                 length_class: length_class.as_deref(),
             };
@@ -2370,7 +2371,7 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
         bias_dump = crate::apply_bias_correction(
             num_refs,
             num_targets,
-            &ref_bytes,
+            ref_bytes,
             &gc_store,
             &lengths,
             length_class.as_deref(),
@@ -2427,7 +2428,7 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
                 hard_filter: opts.hard_filter,
                 discard_orphans: opts.discard_orphans,
                 abundances: &bias_abund,
-                ref_bytes: &ref_bytes,
+                ref_bytes,
                 gc_store: &gc_store,
                 length_class: length_class.as_deref(),
             };
@@ -2456,7 +2457,7 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
             bias_dump = crate::apply_bias_correction(
                 num_refs,
                 num_targets,
-                &ref_bytes,
+                ref_bytes,
                 &gc_store,
                 &lengths,
                 length_class.as_deref(),

@@ -37,7 +37,7 @@ before.
 | Option | Description |
 | --- | --- |
 | `--annotation <gtf\|gff>` | **Required** for genome mode. Transcript models used to build the genome→transcriptome map. |
-| `--genome <fasta>` | Genome FASTA. Optional; supply it to enable bias correction — transcript sequences are reconstructed from exon slices so `--seqBias`/`--gcBias`/`--posBias` work. |
+| `--genome <fasta>` | Genome FASTA. Optional; supply it to enable `--seqBias`/`--gcBias` — transcript sequences are reconstructed from exon slices. `--posBias` needs only transcript lengths and works without it. |
 | `--juncMissDiscount <f>` | Penalty for a spliced read whose junction is not supported by the annotation (bramble `junc_miss_discount`; default `1.0` = no penalty). |
 
 :::note[Short reads]

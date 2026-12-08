@@ -898,6 +898,32 @@ fn gc_bias_rad_uses_ref_seqs_without_transcripts() {
     );
 }
 
+/// Positional bias reads only transcript lengths, which the RAD header
+/// carries: it runs without `-t` or supplied sequences, and gives exactly
+/// what it gives with them.
+#[test]
+fn pos_bias_rad_needs_no_reference_sequences() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (rad, ref_seqs) = bias_ref_seq_fixture(tmp.path());
+
+    let run = |label: &str, seqs: Option<salmon_core::RefSeqs>| {
+        let mut o = opts_for(&tmp.path().join(label));
+        o.pos_bias = true;
+        o.ref_seqs = seqs;
+        assert!(o.transcripts.is_none());
+        std::fs::create_dir_all(&o.output_dir).unwrap();
+        quantify_rad(&o, &rad).expect("quantify_rad --posBias")
+    };
+    let bare = run("bare", None);
+    let with_seqs = run(
+        "with_seqs",
+        Some(salmon_core::RefSeqs::from_sequences(ref_seqs)),
+    );
+    assert!(!bare.bias_dump.obs5_pos.is_empty());
+    assert_eq!(bare.counts, with_seqs.counts);
+    assert_eq!(bare.eff_lengths, with_seqs.eff_lengths);
+}
+
 /// The per-transcript correction must produce finite, bit-identical results
 /// across thread counts.
 #[test]

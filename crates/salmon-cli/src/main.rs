@@ -489,8 +489,8 @@ struct QuantArgs {
     // `--genome` / `--juncMissDiscount` are read only by the genome-projection
     // branch, which `--annotation` selects; without it they were silently
     // accepted and dead (#1140), so clap now enforces the dependency.
-    /// Genome FASTA (genome-alignment mode) — needed only for bias correction, to
-    /// reconstruct transcript sequences from the annotation's exons.
+    /// Genome FASTA (genome-alignment mode) — needed only for `--seqBias` and
+    /// `--gcBias`, to reconstruct transcript sequences from the annotation's exons.
     #[arg(long = "genome", value_name = "FASTA", requires = "annotation")]
     genome: Option<PathBuf>,
     /// Genome-alignment projection: penalty multiplier per junction mismatch
@@ -1525,7 +1525,9 @@ fn run_deterministic(
     // `total_time_seconds` must cover the whole run, not just the requant
     // (#1140: a 10M-pair run otherwise reports ~0.4s against minutes of wall).
     let run_start = std::time::Instant::now();
-    let bias_on = map_opts.seq_bias || map_opts.gc_bias || map_opts.pos_bias;
+    // Only seq/GC bias read the reference bases; positional bias needs just
+    // the transcript lengths, which the RAD header carries.
+    let needs_ref_seqs = map_opts.seq_bias || map_opts.gc_bias;
     // An explicit `--writeRad PATH` is honoured (and kept — it was a requested
     // output); otherwise a temp under the output directory, removed on success
     // unless `--keepRad`.
@@ -1646,13 +1648,13 @@ fn run_deterministic(
 
     // Phase 2 — deterministic quant from the RAD (fixed baked FLD + library
     // format ⇒ order-independent eq-classes + EM). Mirrors the `--rad` knob wiring.
-    // Bias needs the reference sequence, and in reads mode it always comes
+    // Seq/GC bias need the reference sequence, and in reads mode it always comes
     // from the index (which carries the sequences by construction — we just
     // mapped against it); `-t` is warned-and-ignored at dispatch. A previous
     // comment here claimed `-t` was "honoured as a fallback", but the fallback
     // was unreachable: with bias on this load always wins, with bias off the
     // sequences are never read (#1140).
-    if bias_on {
+    if needs_ref_seqs {
         q.ref_seqs = Some(
             salmon_index::load_ref_seqs(&map_opts.index_dir)
                 .context("loading reference sequences from the index for deterministic bias")?,
@@ -2249,19 +2251,17 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     // at invocation, so check it before any work (#1140).
     // Genome projection (`-a --annotation`) is exempt: it reconstructs the
     // transcript sequences from `--genome` plus the annotation and never reads `-t`.
+    // `--posBias` alone is exempt too: it needs only the reference lengths,
+    // which the BAM header carries.
     if args.alignments.is_some()
         && args.annotation.is_none()
         && args.targets.is_none()
-        && (args.seq_bias || args.gc_bias || args.pos_bias)
+        && (args.seq_bias || args.gc_bias)
     {
-        let asked: Vec<&str> = [
-            ("--seqBias", args.seq_bias),
-            ("--gcBias", args.gc_bias),
-            ("--posBias", args.pos_bias),
-        ]
-        .iter()
-        .filter_map(|&(n, on)| on.then_some(n))
-        .collect();
+        let asked: Vec<&str> = [("--seqBias", args.seq_bias), ("--gcBias", args.gc_bias)]
+            .iter()
+            .filter_map(|&(n, on)| on.then_some(n))
+            .collect();
         anyhow::bail!(
             "{} with alignment input (-a) requires -t/--targets: bias correction is computed \
              from the reference sequence at each alignment's position, and a BAM carries only \
@@ -2480,6 +2480,7 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
                 lib_type: opts.lib_type.clone(),
                 junc_miss_discount: args.junc_miss_discount,
                 bias: opts.seq_bias || opts.gc_bias || opts.pos_bias,
+                needs_ref_seqs: opts.seq_bias || opts.gc_bias,
                 fld_mean: opts.fld_mean,
                 fld_sd: opts.fld_sd,
                 fld_max: opts.fld_max,
