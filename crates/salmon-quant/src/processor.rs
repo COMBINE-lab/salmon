@@ -572,8 +572,10 @@ fn record(
 
 /// Fold the most recent fragment's selective-alignment [`MapStats`] into the
 /// shared meta counters. Call once per mapped/attempted fragment on the SA path.
-fn accumulate_vm_stats(maps_empty: bool, counters: &mut Counters) {
+/// Returns whether the fragment was counted as decoy-dominated.
+fn accumulate_vm_stats(maps_empty: bool, counters: &mut Counters) -> bool {
     let s = salmon_map::take_last_map_stats();
+    let decoy = maps_empty && s.decoy_dominated;
     if maps_empty {
         if s.decoy_dominated {
             counters.decoy += 1;
@@ -586,6 +588,7 @@ fn accumulate_vm_stats(maps_empty: bool, counters: &mut Counters) {
     if s.dovetail {
         counters.dovetail += 1;
     }
+    decoy
 }
 
 /// Merge this thread's observed bias models (sequence and GC) into the shared
@@ -622,19 +625,79 @@ impl UnmappedWriter {
     }
 }
 
-/// Append one `"<name> u"` line to this worker's buffer.
+/// Why a fragment is listed in `unmapped_names.txt`: the status column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnmappedStatus {
+    /// `u`: no placement at all (including a fragment discarded for mapping to
+    /// more than `--maxReadOcc` places).
+    Unmapped,
+    /// `d`: dropped because its best placement was on a decoy. These are exactly
+    /// the fragments counted in `num_decoy_fragments`.
+    Decoy,
+    /// `m1`: only mate 1 placed (paired-end orphan).
+    LeftOrphan,
+    /// `m2`: only mate 2 placed.
+    RightOrphan,
+    /// `m12`: both mates placed, but only as orphans — never together as a
+    /// concordant pair (e.g. mate 1 on one transcript, mate 2 on another).
+    BothOrphan,
+}
+
+impl UnmappedStatus {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Unmapped => "u",
+            Self::Decoy => "d",
+            Self::LeftOrphan => "m1",
+            Self::RightOrphan => "m2",
+            Self::BothOrphan => "m12",
+        }
+    }
+}
+
+/// The status to list a fragment under, or `None` when it mapped normally (a
+/// concordant pair, or a single-end read) and is not listed.
+///
+/// `decoy_dominated` must be the same flag that counts the fragment in
+/// `num_decoy_fragments`, so the `d` lines and that count agree.
+fn unmapped_status(placements: &[ScoredMapping], decoy_dominated: bool) -> Option<UnmappedStatus> {
+    if placements.is_empty() {
+        return Some(if decoy_dominated {
+            UnmappedStatus::Decoy
+        } else {
+            UnmappedStatus::Unmapped
+        });
+    }
+    let (mut left, mut right) = (false, false);
+    for m in placements {
+        match m.status {
+            MateStatus::PairedEndLeft => left = true,
+            MateStatus::PairedEndRight => right = true,
+            MateStatus::PairedEndPaired | MateStatus::SingleEnd => return None,
+        }
+    }
+    Some(match (left, right) {
+        (true, false) => UnmappedStatus::LeftOrphan,
+        (false, true) => UnmappedStatus::RightOrphan,
+        _ => UnmappedStatus::BothOrphan,
+    })
+}
+
+/// Append one `"<name> <status>"` line to this worker's buffer.
 ///
 /// The name is the id up to the first whitespace (the conventional fragment
-/// name), lossily decoded. Written straight into the buffer, so an unmapped read
+/// name), lossily decoded. Written straight into the buffer, so a listed read
 /// costs no heap allocation of its own — the old path built a `String` per read
 /// and pushed it into a `Vec` that lived for the whole run.
-fn push_unmapped_name(buf: &mut String, id: &[u8]) {
+fn push_unmapped_name(buf: &mut String, id: &[u8], status: UnmappedStatus) {
     let end = id
         .iter()
         .position(|b| b.is_ascii_whitespace())
         .unwrap_or(id.len());
     buf.push_str(&String::from_utf8_lossy(&id[..end]));
-    buf.push_str(" u\n");
+    buf.push(' ');
+    buf.push_str(status.code());
+    buf.push('\n');
 }
 
 /// Write this worker's buffered unmapped names to the shared file and clear the
@@ -737,8 +800,9 @@ impl<'a, 'r> PairedParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
             // the eq-classes. Apply the same decoy policy here (drop decoy tids,
             // decoy-domination, --allowDecoyOrphans) and account decoy-dominated
             // fragments. SA mode already handled decoys inside finalize.
+            let mut decoy_dominated = false;
             if sh.sketch && sh.salmon.info().num_decoys > 0 {
-                let decoy_dominated =
+                decoy_dominated =
                     salmon_map::filter_sketch_decoys(&mut placements, sh.salmon, &sh.map_cfg.score);
                 if decoy_dominated {
                     counters.decoy += 1;
@@ -749,11 +813,13 @@ impl<'a, 'r> PairedParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
             if placements.len() > sh.max_read_occ {
                 placements.clear();
             }
-            if placements.is_empty() && sh.unmapped_names.is_some() {
-                push_unmapped_name(unmapped, r1.id());
-            }
             if !sh.sketch {
-                accumulate_vm_stats(placements.is_empty(), counters);
+                decoy_dominated = accumulate_vm_stats(placements.is_empty(), counters);
+            }
+            if sh.unmapped_names.is_some() {
+                if let Some(status) = unmapped_status(&placements, decoy_dominated) {
+                    push_unmapped_name(unmapped, r1.id(), status);
+                }
             }
             if sh.sam.is_some() && !placements.is_empty() {
                 crate::sam::write_fragment(
@@ -875,8 +941,9 @@ impl<'a, 'r> ParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
             }
             // Sketch decoy policy (see the paired-end branch): drop decoy tids /
             // decoy-dominated fragments that SA mode handles inside finalize.
+            let mut decoy_dominated = false;
             if sh.sketch && sh.salmon.info().num_decoys > 0 {
-                let decoy_dominated =
+                decoy_dominated =
                     salmon_map::filter_sketch_decoys(&mut placements, sh.salmon, &sh.map_cfg.score);
                 if decoy_dominated {
                     counters.decoy += 1;
@@ -885,11 +952,13 @@ impl<'a, 'r> ParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
             if placements.len() > sh.max_read_occ {
                 placements.clear();
             }
-            if placements.is_empty() && sh.unmapped_names.is_some() {
-                push_unmapped_name(unmapped, rec.id());
-            }
             if !sh.sketch {
-                accumulate_vm_stats(placements.is_empty(), counters);
+                decoy_dominated = accumulate_vm_stats(placements.is_empty(), counters);
+            }
+            if sh.unmapped_names.is_some() {
+                if let Some(status) = unmapped_status(&placements, decoy_dominated) {
+                    push_unmapped_name(unmapped, rec.id(), status);
+                }
             }
             if sh.sam.is_some() && !placements.is_empty() {
                 crate::sam::write_fragment(
