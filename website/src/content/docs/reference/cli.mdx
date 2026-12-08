@@ -152,7 +152,7 @@ at once and says so; the default `AS` scoring needs one pass.
 | `--ma/--mp/--go/--ge` | Match score / mismatch / gap-open / gap-extend. |
 | `--orphanChainSubThresh <f>` | Orphan chain pruning (default `0.0` = align all). |
 | `--noErrorModel` | Disable the alignment error model (overrides `--errorModel`; alignment mode already scores by `AS` without it). |
-| `--errorModel` | Opt in to the order-independent alignment error model in alignment mode (`-a`, needs `-t`). Off by default — alignment mode scores by the BAM `AS` tag (single pass, at least as accurate against truth); this adds a second BAM pass, so the BAM must be a regular file (not a pipe). See [deterministic alignment mode](../../guides/rad-and-determinism/#deterministic-alignment-mode--a---deterministic). |
+| `--errorModel` | Opt in to the order-independent alignment error model in alignment mode (`-a`, needs `-t`). Off by default — alignment mode scores by the BAM `AS` tag (single pass, at least as accurate against truth); this adds a second BAM pass, so the BAM must be a regular file (not a pipe). See [deterministic alignment mode](../../guides/rad-and-determinism/#deterministic-alignment-mode--a). |
 
 ### Model & bias
 
