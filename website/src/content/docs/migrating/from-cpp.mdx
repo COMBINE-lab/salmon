@@ -73,6 +73,13 @@ These still parse so existing scripts run; 2.0 logs a warning and ignores them
 
 - **Sketch orphan rule** defaults to the relaxed policy (see
   `--sketchStrictOrphans`).
+- **`--meta` keeps the weights inside each equivalence class.** C++ salmon's
+  `--meta` ignored the alignment-score and fragment-length weights inside each
+  class (`noRichEqClasses`). 2.x averages them within each class, with range
+  factorization off unless `--rangeFactorizationBins` is given. On real mock
+  communities this had lower error and put fewer reads on absent genomes than
+  C++'s `--meta`; see
+  [Metagenomic quantification](../../guides/metagenomics/#difference-from-salmon-1x).
 - **`-g/--geneMap`: unmatched transcripts are reported differently, not
   aggregated differently.** As in C++ salmon's `aggregateEstimatesToGeneLevel`, a
   transcript with no gene-map entry is emitted as its own single-transcript gene,
