@@ -50,6 +50,7 @@ export default defineConfig({
               label: 'Inferential replicates',
               slug: 'guides/inferential-replicates',
             },
+            { label: 'Optimizer defaults', slug: 'guides/optimizers' },
             {
               label: 'RAD I/O & deterministic quantification',
               slug: 'guides/rad-and-determinism',
