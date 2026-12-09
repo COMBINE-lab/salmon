@@ -59,6 +59,10 @@ export default defineConfig({
               label: 'Genome-alignment quantification',
               slug: 'guides/genome-projection',
             },
+            {
+              label: 'Metagenomic quantification',
+              slug: 'guides/metagenomics',
+            },
           ],
         },
         {

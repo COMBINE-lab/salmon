@@ -1,0 +1,129 @@
+---
+title: Metagenomic quantification
+description: What --meta changes, why it leaves range factorization off by default, and when to turn it back on.
+---
+
+`--meta` is a preset for quantifying reads against a set of genomes or genes
+from many organisms rather than against one transcriptome:
+
+```sh
+salmon quant -i meta_index -l A \
+  -1 r1.fq.gz -2 r2.fq.gz -p 16 \
+  --meta \
+  -o out
+```
+
+It sets:
+
+- **Plain EM instead of VBEM**, as salmon 1.x's preset did.
+- **No range factorization** (`--rangeFactorizationBins 0`), unless you pass
+  `--rangeFactorizationBins` yourself.
+
+`--meta` overrides `--useEM`. Every other option keeps its usual meaning. EM
+always starts from a uniform split, as 1.x's preset requested explicitly.
+
+## Range factorization under `--meta`
+
+Salmon groups fragments that map to the same set of references into one
+equivalence class. Range factorization splits those classes further, according
+to how strongly each fragment prefers each reference (its alignment score and
+fragment-length probability). Fragments that fit one strain a little better than
+its near-identical siblings then keep that preference. Without range
+factorization, the preference is averaged over everything in the class.
+
+This is a real trade-off for metagenomes, and `--meta`'s default takes the side
+of fewer false positives.
+
+- **Range factorization on** splits reads among closely related strains that
+  are present more accurately.
+- **But it also keeps absent near-relatives alive.** A reference genome never
+  matches the organism in the sample exactly. A few hundred or thousand reads
+  will score slightly better on a related genome in the database that isn't in
+  the sample. Range factorization keeps those reads in their own classes, so EM
+  never drives that genome to zero, and it ends up with a share of every read
+  the two genomes have in common.
+
+### Evidence
+
+We tested four real shotgun runs of ZymoBIOMICS mock communities:
+
+- two of the Gut Microbiome Standard (D6331), which contains five *E. coli*
+  strains;
+- one of the even Microbial Community Standard (D6300);
+- one of the log-distributed standard (D6310).
+
+Each was quantified against two references:
+
+- the community's own genomes;
+- a 229 Mb database that adds 23 near-relatives which aren't in the sample. One
+  of them is *E. coli* K-12 MG1655, 99.97% identical to the JM109 strain in the
+  Gut standard.
+
+Accuracy is the L1 error against each genome's abundance estimated from the
+coverage of k-mers unique to it. That check doesn't depend on EM, and it
+confirms none of the added near-relatives is present. Zymo's stated composition
+can't rank the settings: every setting misses it by about the same amount,
+because of lot-to-lot and library variation.
+
+Gut standard, database reference:
+
+| Setting | Overall error | Error splitting the five *E. coli* strains | Reads assigned to absent genomes |
+| --- | --- | --- | --- |
+| `--meta` (default) | .0355 / .0298 | .061 / .091 | **0.16% / 0.11%** |
+| `--meta --rangeFactorizationBins 4` | .0365 / .0332 | .048 / .068 | 0.33% / 0.52% |
+| `--meta --rangeFactorizationBins 4 --emAccel daarem` | .0359 / **.0286** | **.045 / .053** | 0.30% / 0.28% |
+
+Each cell gives the two runs.
+
+- **With the database:** range factorization split the *E. coli* strains 21–25%
+  more accurately (26–42% with DAAREM), but put 2–5× more reads on genomes that
+  weren't there, mostly on K-12. With plain EM, overall error was slightly better
+  without it in all four runs. The differences were 0.0004–0.0034, small next to
+  the strain and false-positive effects. With DAAREM, one Gut run did slightly
+  better with it.
+- **With only the community's own genomes:** range factorization was slightly
+  better on both Gut runs (.0308 vs .0324 and .0234 vs .0264), tied on the even
+  standard, and slightly worse on the log standard (.0096 vs .0092).
+- **No present genome was lost:** none expected to get 10 or more reads was
+  zeroed in any run.
+- **Cost:** range factorization roughly doubled the number of equivalence
+  classes. Memory and run time were unchanged at this scale.
+
+Synthetic metagenomes look very different. When strains differ only by SNPs
+and the reads come from exactly the reference genomes, turning range
+factorization off made strain estimates 15–36× worse. That setting has no gap
+between reference and sample, so every difference in alignment score is real
+signal. Real strains differ mostly in gene content, which the equivalence
+classes capture either way.
+
+### Which to use
+
+- **Profiling a community against a database, where false presence calls
+  matter:** keep the default.
+- **Separating strains you know are present, or using a reference built from
+  the sample itself** (for example, assembled genomes): turn range factorization
+  on with `--rangeFactorizationBins 4`. Adding `--emAccel daarem` runs EM to
+  convergence, which also cut the reads left on absent near-relatives in our
+  tests (from 0.52% to 0.28% in one Gut run).
+
+## Optimizer
+
+The choice of optimizer didn't change accuracy on these communities: plain EM,
+VBEM and DAAREM agreed within 0.001 L1 with range factorization off. EM took a
+tenth of a second or less. `--emAccel daarem` is worth trying for very large
+databases, where it was 4.8× faster on a synthetic community with one large
+connected component.
+
+## Difference from salmon 1.x
+
+Salmon 1.x's `--meta` never turned off range factorization. The option predates
+range factorization. Instead it ignored the alignment-score and fragment-length
+weights inside each equivalence class altogether (`noRichEqClasses`).
+
+Salmon 2.x keeps those weights, averaged within each class when range
+factorization is off. In the Gut runs above, salmon 1.9's `--meta` had the
+highest error and put the most reads on absent genomes (0.70% and 0.87%) of any
+setting tested.
+
+Before this release, `--meta` also silently ignored an explicit
+`--rangeFactorizationBins`. It now uses the value you give.
