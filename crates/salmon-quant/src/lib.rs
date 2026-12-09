@@ -48,7 +48,7 @@ use piscem_rs::mapping::hit_searcher::SkippingStrategy;
 
 use salmon_core::{LibraryFormat, PhaseTimer, ReadType};
 use salmon_index::{RefseqLoad, SalmonIndex};
-pub use salmon_infer::{EmAccel, EmOptions, EmStop};
+pub use salmon_infer::{BootstrapMode, EmAccel, EmOptions, EmStop};
 use salmon_map::MapConfig;
 use salmon_model::{FragmentLengthDistribution, LibraryTypeDetector};
 pub use salmon_rad::ChunkCodec;
@@ -391,16 +391,13 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
     let start_time = asctime_now();
     let run_timer = std::time::Instant::now();
     let mut timer = PhaseTimer::new();
-    // The raw reference nucleotides are only needed for selective-alignment
-    // extension (non-sketch mapping) and for sequence-dependent bias correction
-    // (seq/GC; positional bias is sequence-free). In sketch mode without seq/GC
-    // bias we can skip loading them entirely — with a genome decoy this is a
-    // multi-GB resident-memory saving.
-    // The bias models read whole transcripts as bytes; mapping only reads short
-    // windows, so it holds them at two bits per base.
-    let refseq_load = if opts.seq_bias || opts.gc_bias {
-        RefseqLoad::Bytes
-    } else if !opts.sketch {
+    // The mapping pass reads reference nucleotides only for selective-alignment
+    // extension, and only in short windows, so it holds them at two bits per
+    // base; sketch mode reads none and skips the load entirely (with a genome
+    // decoy, a multi-GB resident-memory saving). Seq/GC bias read whole
+    // transcripts as bytes, but only when the RAD is quantified, from a load
+    // of their own.
+    let refseq_load = if !opts.sketch {
         RefseqLoad::Packed
     } else {
         RefseqLoad::None
@@ -788,9 +785,9 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
     // worker references to `rad_writer` are already dropped; it sits idle until
     // then.
 
-    // Write aux_info/unmapped_names.txt ("<name> <status>" per line; the port maps
-    // unmapped fragments as "u" — orphan/decoy sub-codes await mapper-reason
-    // reporting, tracked with the *_vm counters).
+    // Close aux_info/unmapped_names.txt ("<name> <status>" per line: `u` unmapped,
+    // `d` decoy-dominated, `m1`/`m2`/`m12` paired-end orphans; see
+    // `processor::unmapped_status`).
     // Every worker has joined, so nothing more will be written: flush and close.
     if let Some(collector) = unmapped_collector {
         collector

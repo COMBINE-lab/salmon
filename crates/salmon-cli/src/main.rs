@@ -200,10 +200,11 @@ impl From<EmAccelArg> for EmAccel {
 /// CLI surface for [`EmStop`]: when an unaccelerated EM/VBEM run stops.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum EmStopArg {
-    /// salmon's rule: the whole problem at once (salmon ≤ 2.8).
+    /// Stop all transcripts together at the first iteration where the
+    /// relative-change criterion holds over all of them (salmon 1.x and ≤ 2.8).
     Global,
-    /// Each connected component on its own, once its projected remaining
-    /// movement is small.
+    /// Stop each connected component on its own, once the criterion holds over
+    /// it and its projected remaining movement is small.
     Projected,
 }
 
@@ -217,13 +218,76 @@ impl From<EmStopArg> for EmStop {
 }
 
 /// Apply `--stopRule` to whichever optimizer will run; without it each keeps
-/// its default.
+/// its default. Call after `em.accel` is set: the accelerators have their own
+/// stopping test, so the rule is a no-op there, and that is worth a warning.
 fn apply_stop_rule(em: &mut salmon_quant::EmOptions, rule: Option<EmStopArg>) {
     if let Some(r) = rule {
+        if em.accel != EmAccel::None {
+            tracing::warn!(
+                "--stopRule has no effect with --emAccel: the accelerators use their own stopping test"
+            );
+        }
         em.vb_stop = r.into();
         em.em_stop = r.into();
     }
+    // The global rule's minimum is salmon 1.x's (`CollapsedEMOptimizer::optimize`
+    // sets `minIter = 100`), so `--stopRule global` reproduces 1.x. On a small run
+    // the relative-change test can pass at its first check, so the minimum alone
+    // decides where such a run stops. Bootstrap replicates keep their own minimum
+    // of 50, as in 1.x; the projected rule and the accelerators keep theirs.
+    let stop = if em.use_vbem { em.vb_stop } else { em.em_stop };
+    if em.accel == EmAccel::None && stop == EmStop::Global {
+        em.min_iter = em.min_iter.max(GLOBAL_RULE_MIN_ITER);
+    }
 }
+
+/// VBEM prior per transcript when `--vbPrior` is not given.
+const DEFAULT_VB_PRIOR: f64 = 0.01;
+
+/// VBEM prior per nucleotide when `--perNucleotidePrior` is given without
+/// `--vbPrior` (salmon 1.x's value). A 2 kb transcript gets about 0.02.
+///
+/// Reusing the per-transcript default here, as salmon ≤ 2.12 did, gave that
+/// transcript about 20 pseudo-reads: on a 10M-pair simulation every
+/// transcript came out nonzero, Spearman against the truth fell from 0.93 to
+/// 0.37, and 13% of TPM went to absent transcripts.
+const DEFAULT_PER_NUCLEOTIDE_PRIOR: f64 = 1e-5;
+
+/// The VBEM prior in effect: the user's `--vbPrior`, else the default for the
+/// prior's unit.
+fn resolve_vb_prior(given: Option<f64>, per_nucleotide: bool) -> f64 {
+    given.unwrap_or(if per_nucleotide {
+        DEFAULT_PER_NUCLEOTIDE_PRIOR
+    } else {
+        DEFAULT_VB_PRIOR
+    })
+}
+
+/// Minimum EM/VBEM iterations under the global stopping rule (salmon 1.x's).
+const GLOBAL_RULE_MIN_ITER: u32 = 100;
+
+/// How bootstrap replicates are optimized: `--legacyBootstraps` keeps salmon
+/// ≤ 2.12's replicates (the main optimizer from a uniform start).
+fn bootstrap_mode(legacy: bool) -> salmon_quant::BootstrapMode {
+    if legacy {
+        salmon_quant::BootstrapMode::Legacy
+    } else {
+        salmon_quant::BootstrapMode::RandomStartEm
+    }
+}
+
+/// Range-factorization bins in effect: an explicit `--rangeFactorizationBins`
+/// always wins; otherwise 4, or 0 under the `--meta` preset.
+fn resolve_range_factorization_bins(meta: bool, explicit: Option<u32>) -> u32 {
+    explicit.unwrap_or(if meta {
+        0
+    } else {
+        DEFAULT_RANGE_FACTORIZATION_BINS
+    })
+}
+
+/// Default range-factorization bins (salmon 1.x's).
+const DEFAULT_RANGE_FACTORIZATION_BINS: u32 = 4;
 
 /// Defaults for the fragment-length prior flags. Held here (rather than in
 /// `default_value_t`) so the flags can stay `Option` and salmon can distinguish
@@ -460,8 +524,8 @@ struct QuantArgs {
     // `--genome` / `--juncMissDiscount` are read only by the genome-projection
     // branch, which `--annotation` selects; without it they were silently
     // accepted and dead (#1140), so clap now enforces the dependency.
-    /// Genome FASTA (genome-alignment mode) — needed only for bias correction, to
-    /// reconstruct transcript sequences from the annotation's exons.
+    /// Genome FASTA (genome-alignment mode) — needed only for `--seqBias` and
+    /// `--gcBias`, to reconstruct transcript sequences from the annotation's exons.
     #[arg(long = "genome", value_name = "FASTA", requires = "annotation")]
     genome: Option<PathBuf>,
     /// Genome-alignment projection: penalty multiplier per junction mismatch
@@ -538,15 +602,18 @@ struct QuantArgs {
     /// interactive terminal and never when `--quiet`).
     #[arg(long = "no-progress")]
     no_progress: bool,
-    /// Metagenomic preset (salmon's `--meta`): use plain EM (not VBEM), disable
-    /// range-factorized/rich equivalence classes, and initialize abundances
-    /// uniformly — settings better suited to metagenomic references. Overrides
-    /// `--useEM`/`--rangeFactorizationBins`.
+    /// Metagenomic preset: use plain EM (not VBEM) from a uniform start, and
+    /// equivalence classes without range factorization (`--rangeFactorizationBins 0`)
+    /// unless `--rangeFactorizationBins` is given, in which case that value is
+    /// used. Overrides `--useEM`. Without range factorization, absent
+    /// near-relatives in a database pick up fewer reads; with it
+    /// (`--rangeFactorizationBins 4`), present strains are split more accurately.
     #[arg(long = "meta")]
     meta: bool,
-    /// Range-factorization bins for equivalence classes (0 disables).
-    #[arg(long = "rangeFactorizationBins", default_value_t = 4)]
-    range_factorization_bins: u32,
+    /// Range-factorization bins for equivalence classes (0 disables). Default 4,
+    /// or 0 under `--meta`.
+    #[arg(long = "rangeFactorizationBins")]
+    range_factorization_bins: Option<u32>,
     /// Prior weight for strand-incompatible mappings (0 drops them).
     #[arg(long = "incompatPrior", default_value_t = 0.0, value_parser = parse_unit_f64)]
     incompat_prior: f64,
@@ -556,7 +623,9 @@ struct QuantArgs {
     /// Like --dumpEq, but also write per-transcript weights in each class.
     #[arg(long = "dumpEqWeights")]
     dump_eq_weights: bool,
-    /// Write the names of unmapped fragments to aux_info/unmapped_names.txt.
+    /// Write the names of unmapped fragments to aux_info/unmapped_names.txt,
+    /// each with a status: u (unmapped), d (decoy-dominated), m1/m2/m12
+    /// (paired-end orphans: mate 1, mate 2, or both placed but never as a pair).
     #[arg(long = "writeUnmappedNames")]
     write_unmapped_names: bool,
     /// Write per-mapping SAM records to this file (spoofed CIGAR, like salmon's
@@ -656,8 +725,19 @@ struct QuantArgs {
     #[arg(long = "noCompressRad")]
     no_compress_rad: bool,
     /// Number of bootstrap replicates for posterior uncertainty.
+    ///
+    /// Each replicate resamples the equivalence-class counts and runs plain EM
+    /// from a random start, whichever optimizer produced the point estimate, so
+    /// transcripts the data cannot tell apart show that in their spread.
     #[arg(long = "numBootstraps", default_value_t = 0)]
     num_bootstraps: u32,
+    /// Bootstrap replicates as salmon ≤ 2.12 ran them: the point estimate's own
+    /// optimizer (VBEM by default) from a uniform start. Kept to reproduce
+    /// earlier results; those replicates call isoforms VBEM zeroes certainly
+    /// absent even where the data cannot tell, which inflates false discoveries
+    /// downstream.
+    #[arg(long = "legacyBootstraps", hide = true)]
+    legacy_bootstraps: bool,
     /// Number of Gibbs posterior samples (mutually exclusive with bootstraps).
     ///
     /// `conflicts_with` makes that exclusivity real. It was previously only
@@ -742,20 +822,35 @@ struct QuantArgs {
     /// (repetitive-hit guard; salmon's `maxOccsPerHit`).
     #[arg(long = "maxOccsPerHit")]
     max_occs_per_hit: Option<usize>,
-    /// VBEM per-feature Dirichlet prior weight.
-    #[arg(long = "vbPrior", default_value_t = 1e-2, value_parser = parse_positive_f64)]
-    vb_prior: f64,
+    /// VBEM Dirichlet prior weight [default: 0.01 per transcript, or 1e-5 per
+    /// nucleotide with --perNucleotidePrior].
+    ///
+    /// Smaller values make the estimate sparser: more transcripts with little
+    /// unique evidence are set to zero.
+    // `Option` so the default can depend on --perNucleotidePrior, as in salmon 1.x.
+    #[arg(long = "vbPrior", value_parser = parse_positive_f64)]
+    vb_prior: Option<f64>,
     /// EM/VBEM convergence acceleration. `squarem` needs fewer M-steps for a given
     /// accuracy (with VBEM it pays off at tighter tolerances); `daarem` requires
     /// `--useEM` and is the fastest option there. Neither is byte-identical to
     /// the default `none`.
     #[arg(long = "emAccel", value_enum, default_value_t = EmAccelArg::None)]
     em_accel: EmAccelArg,
-    /// When unaccelerated EM/VBEM stops (expert): `projected` stops each
-    /// connected component once salmon's criterion holds over it and its
-    /// projected remaining movement is small; `global` is salmon ≤ 2.8's rule
-    /// over all transcripts at once, and reproduces its results.
-    #[arg(long = "stopRule", value_enum, hide = true)]
+    /// When EM/VBEM stops iterating [default: projected with VBEM, global with
+    /// --useEM].
+    ///
+    /// `projected` stops each connected component (transcripts linked by
+    /// shared fragments) once salmon's relative-change criterion holds over it
+    /// and its projected remaining movement is below 0.1% of its fragments, so
+    /// each component runs until it converges. `global` stops all transcripts
+    /// together at the first iteration, after at least 100, where the
+    /// criterion holds over all of them: salmon 1.x's rule, kept so 1.x's
+    /// results can be reproduced. On a small run that test can pass at its
+    /// first check while a family of near-identical isoforms is still
+    /// drifting (salmon then warns), so one family's result depends on when
+    /// the whole run stops, and so on what else is quantified with it. Has no
+    /// effect with --emAccel.
+    #[arg(long = "stopRule", value_enum)]
     stop_rule: Option<EmStopArg>,
     /// Mean of the fragment-length distribution prior [default: 250].
     ///
@@ -797,7 +892,8 @@ struct QuantArgs {
     /// Interpret --vbPrior as a per-transcript prior (salmon's default).
     #[arg(long = "perTranscriptPrior")]
     per_transcript_prior: bool,
-    /// Interpret --vbPrior as a per-nucleotide prior (scaled by effective length).
+    /// Interpret --vbPrior as a per-nucleotide prior (scaled by effective
+    /// length). Without --vbPrior the prior is then 1e-5 per nucleotide.
     #[arg(long = "perNucleotidePrior", conflicts_with = "per_transcript_prior")]
     per_nucleotide_prior: bool,
     /// Significant digits for the EffectiveLength and NumReads columns of quant.sf.
@@ -1475,7 +1571,9 @@ fn run_deterministic(
     // `total_time_seconds` must cover the whole run, not just the requant
     // (#1140: a 10M-pair run otherwise reports ~0.4s against minutes of wall).
     let run_start = std::time::Instant::now();
-    let bias_on = map_opts.seq_bias || map_opts.gc_bias || map_opts.pos_bias;
+    // Only seq/GC bias read the reference bases; positional bias needs just
+    // the transcript lengths, which the RAD header carries.
+    let needs_ref_seqs = map_opts.seq_bias || map_opts.gc_bias;
     // An explicit `--writeRad PATH` is honoured (and kept — it was a requested
     // output); otherwise a temp under the output directory, removed on success
     // unless `--keepRad`.
@@ -1596,13 +1694,13 @@ fn run_deterministic(
 
     // Phase 2 — deterministic quant from the RAD (fixed baked FLD + library
     // format ⇒ order-independent eq-classes + EM). Mirrors the `--rad` knob wiring.
-    // Bias needs the reference sequence, and in reads mode it always comes
+    // Seq/GC bias need the reference sequence, and in reads mode it always comes
     // from the index (which carries the sequences by construction — we just
     // mapped against it); `-t` is warned-and-ignored at dispatch. A previous
     // comment here claimed `-t` was "honoured as a fallback", but the fallback
     // was unreachable: with bias on this load always wins, with bias off the
     // sequences are never read (#1140).
-    if bias_on {
+    if needs_ref_seqs {
         q.ref_seqs = Some(
             salmon_index::load_ref_seqs(&map_opts.index_dir)
                 .context("loading reference sequences from the index for deterministic bias")?,
@@ -2199,19 +2297,17 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     // at invocation, so check it before any work (#1140).
     // Genome projection (`-a --annotation`) is exempt: it reconstructs the
     // transcript sequences from `--genome` plus the annotation and never reads `-t`.
+    // `--posBias` alone is exempt too: it needs only the reference lengths,
+    // which the BAM header carries.
     if args.alignments.is_some()
         && args.annotation.is_none()
         && args.targets.is_none()
-        && (args.seq_bias || args.gc_bias || args.pos_bias)
+        && (args.seq_bias || args.gc_bias)
     {
-        let asked: Vec<&str> = [
-            ("--seqBias", args.seq_bias),
-            ("--gcBias", args.gc_bias),
-            ("--posBias", args.pos_bias),
-        ]
-        .iter()
-        .filter_map(|&(n, on)| on.then_some(n))
-        .collect();
+        let asked: Vec<&str> = [("--seqBias", args.seq_bias), ("--gcBias", args.gc_bias)]
+            .iter()
+            .filter_map(|&(n, on)| on.then_some(n))
+            .collect();
         anyhow::bail!(
             "{} with alignment input (-a) requires -t/--targets: bias correction is computed \
              from the reference sequence at each alignment's position, and a BAM carries only \
@@ -2305,25 +2401,31 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
             );
         }
     }
-    // `--meta` (metagenomic preset) forces plain EM (no VBEM) and disables rich /
-    // range-factorized equivalence classes, matching salmon's --meta. salmon's
-    // preset also sets initUniform; the Rust offline EM already initializes
-    // uniformly, so that part is inherent. --meta overrides --useEM/--rangeFactorizationBins.
+    // `--meta` (metagenomic preset) forces plain EM (no VBEM) and, by default,
+    // equivalence classes without range factorization. salmon 1.x's preset also
+    // set initUniform, which the offline EM here always does, and
+    // noRichEqClasses (every within-class weight set to 1). The port mapped the
+    // latter to zero range-factorization bins, which still pools the weights
+    // rather than dropping them. An explicit --rangeFactorizationBins is honoured.
     let use_vbem = !args.use_em && !args.meta;
+    let vb_prior = resolve_vb_prior(args.vb_prior, args.per_nucleotide_prior);
     if use_vbem && args.em_accel == EmAccelArg::Daarem {
         anyhow::bail!(
             "--emAccel daarem requires plain EM (--useEM or --meta); with VBEM, the \
              default optimizer, use --emAccel none or squarem"
         );
     }
-    let range_factorization_bins = if args.meta {
-        0
-    } else {
-        args.range_factorization_bins
-    };
+    let range_factorization_bins =
+        resolve_range_factorization_bins(args.meta, args.range_factorization_bins);
     if args.meta {
         tracing::info!(
-            "--meta: metagenomic preset (plain EM, no range-factorized equivalence classes, uniform init)"
+            "--meta: metagenomic preset (plain EM, uniform init, {} range-factorization bins{})",
+            range_factorization_bins,
+            if args.range_factorization_bins.is_some() {
+                " as given"
+            } else {
+                ""
+            }
         );
     }
     // Alignment-based mode: quantify directly from a BAM.
@@ -2372,9 +2474,10 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
         opts.pos_bias = args.pos_bias;
         opts.bias_seed_em_iters = args.bias_seed_em_iters;
         opts.incompat_prior = args.incompat_prior;
-        opts.em.vb_prior = args.vb_prior;
+        opts.em.vb_prior = vb_prior;
         opts.em.per_nucleotide_prior = args.per_nucleotide_prior;
         opts.em.accel = args.em_accel.into();
+        opts.em.bootstrap = bootstrap_mode(args.legacy_bootstraps);
         apply_stop_rule(&mut opts.em, args.stop_rule);
         opts.sig_digits = args.sig_digits;
         opts.fld_mean = args.fld_mean.unwrap_or(DEFAULT_FLD_MEAN);
@@ -2429,6 +2532,7 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
                 lib_type: opts.lib_type.clone(),
                 junc_miss_discount: args.junc_miss_discount,
                 bias: opts.seq_bias || opts.gc_bias || opts.pos_bias,
+                needs_ref_seqs: opts.seq_bias || opts.gc_bias,
                 fld_mean: opts.fld_mean,
                 fld_sd: opts.fld_sd,
                 fld_max: opts.fld_max,
@@ -2553,9 +2657,10 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
         opts.bias_seed_em_iters = args.bias_seed_em_iters;
         opts.score_exp = args.score_exp.unwrap_or(1.0);
         opts.incompat_prior = args.incompat_prior;
-        opts.em.vb_prior = args.vb_prior;
+        opts.em.vb_prior = vb_prior;
         opts.em.per_nucleotide_prior = args.per_nucleotide_prior;
         opts.em.accel = args.em_accel.into();
+        opts.em.bootstrap = bootstrap_mode(args.legacy_bootstraps);
         apply_stop_rule(&mut opts.em, args.stop_rule);
         opts.sig_digits = args.sig_digits;
         opts.fld_mean = args.fld_mean.unwrap_or(DEFAULT_FLD_MEAN);
@@ -2913,9 +3018,10 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     opts.map_config.collect.consensus_fraction = 1.0 - args.consensus_slack.unwrap_or(0.35);
     opts.map_config.collect.max_hit_occ = args.max_occs_per_hit.unwrap_or(1000);
     // inference + fragment-length-distribution knobs
-    opts.em.vb_prior = args.vb_prior;
+    opts.em.vb_prior = vb_prior;
     opts.em.per_nucleotide_prior = args.per_nucleotide_prior;
     opts.em.accel = args.em_accel.into();
+    opts.em.bootstrap = bootstrap_mode(args.legacy_bootstraps);
     apply_stop_rule(&mut opts.em, args.stop_rule);
     opts.sig_digits = args.sig_digits;
     opts.max_read_occ = args.max_read_occ.unwrap_or(250);
@@ -3335,6 +3441,101 @@ mod tests {
             Command::Quant(args) => Ok(args),
             _ => unreachable!("parsed a non-quant subcommand"),
         }
+    }
+
+    /// `--meta` defaults to no range factorization but no longer overrides an
+    /// explicit `--rangeFactorizationBins`, which used to be ignored silently.
+    #[test]
+    fn meta_honours_an_explicit_range_factorization_bins() {
+        let bins = |extra: &[&str]| {
+            let a = quant_args(extra).unwrap();
+            resolve_range_factorization_bins(a.meta, a.range_factorization_bins)
+        };
+        assert_eq!(bins(&[]), 4);
+        assert_eq!(bins(&["--rangeFactorizationBins", "0"]), 0);
+        assert_eq!(bins(&["--rangeFactorizationBins", "7"]), 7);
+        assert_eq!(bins(&["--meta"]), 0);
+        assert_eq!(bins(&["--meta", "--rangeFactorizationBins", "4"]), 4);
+    }
+
+    /// `--stopRule` is a supported option: without it each optimizer keeps its
+    /// own default (VBEM projected, plain EM global), and with it both use the
+    /// rule given.
+    #[test]
+    fn stop_rule_defaults_and_overrides() {
+        let rule_of = |extra: &[&str]| {
+            let mut em = salmon_quant::EmOptions::default();
+            apply_stop_rule(&mut em, quant_args(extra).unwrap().stop_rule);
+            (em.vb_stop, em.em_stop)
+        };
+        assert_eq!(rule_of(&[]), (EmStop::Projected, EmStop::Global));
+        assert_eq!(
+            rule_of(&["--stopRule", "global"]),
+            (EmStop::Global, EmStop::Global)
+        );
+        assert_eq!(
+            rule_of(&["--stopRule", "projected"]),
+            (EmStop::Projected, EmStop::Projected)
+        );
+        assert!(quant_args(&["--stopRule", "componentwise"]).is_err());
+    }
+
+    /// The VB prior defaults to 0.01 per transcript, or 1e-5 per nucleotide under
+    /// --perNucleotidePrior (not 0.01 per nucleotide, which gives a 2 kb
+    /// transcript a prior of about 20 reads); a given value is used as is in
+    /// either unit, and the library default matches the CLI's.
+    #[test]
+    fn vb_prior_default_depends_on_its_unit() {
+        let prior = |extra: &[&str]| {
+            let a = quant_args(extra).unwrap();
+            resolve_vb_prior(a.vb_prior, a.per_nucleotide_prior)
+        };
+        assert_eq!(prior(&[]), 0.01);
+        assert_eq!(prior(&["--perTranscriptPrior"]), 0.01);
+        assert_eq!(prior(&["--perNucleotidePrior"]), 1e-5);
+        assert_eq!(prior(&["--vbPrior", "0.1"]), 0.1);
+        assert_eq!(
+            prior(&["--perNucleotidePrior", "--vbPrior", "0.003"]),
+            0.003
+        );
+        assert_eq!(salmon_quant::EmOptions::default().vb_prior, prior(&[]));
+    }
+
+    /// The global rule runs at least salmon 1.x's 100 iterations; everything
+    /// else keeps the default minimum of 50.
+    #[test]
+    fn global_rule_uses_salmon_1x_minimum_iterations() {
+        let min_iter = |use_vbem: bool, accel: EmAccel, extra: &[&str]| {
+            let mut em = salmon_quant::EmOptions {
+                use_vbem,
+                accel,
+                ..Default::default()
+            };
+            apply_stop_rule(&mut em, quant_args(extra).unwrap().stop_rule);
+            em.min_iter
+        };
+        let none = EmAccel::None;
+        assert_eq!(min_iter(true, none, &[]), 50, "VBEM default: projected");
+        assert_eq!(min_iter(true, none, &["--stopRule", "global"]), 100);
+        assert_eq!(min_iter(false, none, &[]), 100, "--useEM default: global");
+        assert_eq!(min_iter(false, none, &["--stopRule", "projected"]), 50);
+        assert_eq!(min_iter(false, EmAccel::Daarem, &[]), 50);
+        assert_eq!(
+            min_iter(false, EmAccel::Squarem, &["--stopRule", "global"]),
+            50
+        );
+    }
+
+    /// Bootstrap replicates default to random-start EM; `--legacyBootstraps`
+    /// restores salmon ≤ 2.12's.
+    #[test]
+    fn legacy_bootstraps_flag_selects_the_old_replicates() {
+        let mode = |extra: &[&str]| bootstrap_mode(quant_args(extra).unwrap().legacy_bootstraps);
+        assert_eq!(mode(&[]), salmon_quant::BootstrapMode::RandomStartEm);
+        assert_eq!(
+            mode(&["--legacyBootstraps"]),
+            salmon_quant::BootstrapMode::Legacy
+        );
     }
 
     use std::path::Path;

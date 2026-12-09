@@ -164,10 +164,13 @@ pub(crate) struct Shared<'a> {
 /// is invisible at low thread counts. Accumulating privately and merging once
 /// per thread is the same pattern the bias models already use.
 ///
-/// `processed` alone merges once per batch, so the progress display stays live.
+/// `processed` and `mapped` merge once per batch instead, so the progress
+/// display stays live.
 #[derive(Default)]
 pub(crate) struct Counters {
     pub processed: u64,
+    /// flushed with `processed`, once per batch
+    pub mapped: u64,
     pub orphan: u64,
     /// see [`Shared::num_frags_compat`]
     pub frags_compat: u64,
@@ -364,10 +367,7 @@ fn record_discrete(
     // is quantified, so it is not mapped: counting it here made `--skipQuant`
     // (which reports these phase-1 totals) disagree with the full run.
     if !wrong_strand_dropped {
-        // Stays shared, unlike the other tallies: `record` reads this running
-        // total to gate the auxiliary models (see `use_aux`), so a per-worker
-        // count merged at thread end would leave it at zero for the whole run.
-        sh.num_mapped.fetch_add(1, Ordering::Relaxed);
+        counters.mapped += 1;
         // Same orphan definition `record` uses: a fragment's surviving mappings
         // share one status, so the first is representative. Counting it here is
         // what lets `--deterministic` report the concordant/orphan split in
@@ -526,8 +526,7 @@ fn record(
     // quantifies as nothing — which also broke the invariant `Σ NumReads ==
     // num_mapped`. C++ salmon likewise counts a fragment as mapped only once it
     // has a compatible mapping.
-    // (Shared rather than per-worker so the progress display can poll it.)
-    sh.num_mapped.fetch_add(1, Ordering::Relaxed);
+    counters.mapped += 1;
     // Classify the fragment as orphan when only one mate of a pair was placed
     // (PairedEndLeft / PairedEndRight). Single-end libraries never count as
     // orphan here.
@@ -573,8 +572,10 @@ fn record(
 
 /// Fold the most recent fragment's selective-alignment [`MapStats`] into the
 /// shared meta counters. Call once per mapped/attempted fragment on the SA path.
-fn accumulate_vm_stats(maps_empty: bool, counters: &mut Counters) {
+/// Returns whether the fragment was counted as decoy-dominated.
+fn accumulate_vm_stats(maps_empty: bool, counters: &mut Counters) -> bool {
     let s = salmon_map::take_last_map_stats();
+    let decoy = maps_empty && s.decoy_dominated;
     if maps_empty {
         if s.decoy_dominated {
             counters.decoy += 1;
@@ -587,6 +588,7 @@ fn accumulate_vm_stats(maps_empty: bool, counters: &mut Counters) {
     if s.dovetail {
         counters.dovetail += 1;
     }
+    decoy
 }
 
 /// Merge this thread's observed bias models (sequence and GC) into the shared
@@ -623,19 +625,79 @@ impl UnmappedWriter {
     }
 }
 
-/// Append one `"<name> u"` line to this worker's buffer.
+/// Why a fragment is listed in `unmapped_names.txt`: the status column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnmappedStatus {
+    /// `u`: no placement at all (including a fragment discarded for mapping to
+    /// more than `--maxReadOcc` places).
+    Unmapped,
+    /// `d`: dropped because its best placement was on a decoy. These are exactly
+    /// the fragments counted in `num_decoy_fragments`.
+    Decoy,
+    /// `m1`: only mate 1 placed (paired-end orphan).
+    LeftOrphan,
+    /// `m2`: only mate 2 placed.
+    RightOrphan,
+    /// `m12`: both mates placed, but only as orphans — never together as a
+    /// concordant pair (e.g. mate 1 on one transcript, mate 2 on another).
+    BothOrphan,
+}
+
+impl UnmappedStatus {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Unmapped => "u",
+            Self::Decoy => "d",
+            Self::LeftOrphan => "m1",
+            Self::RightOrphan => "m2",
+            Self::BothOrphan => "m12",
+        }
+    }
+}
+
+/// The status to list a fragment under, or `None` when it mapped normally (a
+/// concordant pair, or a single-end read) and is not listed.
+///
+/// `decoy_dominated` must be the same flag that counts the fragment in
+/// `num_decoy_fragments`, so the `d` lines and that count agree.
+fn unmapped_status(placements: &[ScoredMapping], decoy_dominated: bool) -> Option<UnmappedStatus> {
+    if placements.is_empty() {
+        return Some(if decoy_dominated {
+            UnmappedStatus::Decoy
+        } else {
+            UnmappedStatus::Unmapped
+        });
+    }
+    let (mut left, mut right) = (false, false);
+    for m in placements {
+        match m.status {
+            MateStatus::PairedEndLeft => left = true,
+            MateStatus::PairedEndRight => right = true,
+            MateStatus::PairedEndPaired | MateStatus::SingleEnd => return None,
+        }
+    }
+    Some(match (left, right) {
+        (true, false) => UnmappedStatus::LeftOrphan,
+        (false, true) => UnmappedStatus::RightOrphan,
+        _ => UnmappedStatus::BothOrphan,
+    })
+}
+
+/// Append one `"<name> <status>"` line to this worker's buffer.
 ///
 /// The name is the id up to the first whitespace (the conventional fragment
-/// name), lossily decoded. Written straight into the buffer, so an unmapped read
+/// name), lossily decoded. Written straight into the buffer, so a listed read
 /// costs no heap allocation of its own — the old path built a `String` per read
 /// and pushed it into a `Vec` that lived for the whole run.
-fn push_unmapped_name(buf: &mut String, id: &[u8]) {
+fn push_unmapped_name(buf: &mut String, id: &[u8], status: UnmappedStatus) {
     let end = id
         .iter()
         .position(|b| b.is_ascii_whitespace())
         .unwrap_or(id.len());
     buf.push_str(&String::from_utf8_lossy(&id[..end]));
-    buf.push_str(" u\n");
+    buf.push(' ');
+    buf.push_str(status.code());
+    buf.push('\n');
 }
 
 /// Write this worker's buffered unmapped names to the shared file and clear the
@@ -695,6 +757,8 @@ impl<'a, 'r> PairedParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
         // Reused across the batch's reads (the `*_into` calls clear it), so the
         // per-fragment result Vec isn't reallocated per read.
         let mut placements: Vec<ScoredMapping> = Vec::new();
+        // likewise the RAD record's hits
+        let mut rad_hits = Vec::new();
         for (r1, r2) in pairs {
             // Per fragment, not per batch: a batch runs far longer than one
             // broker sampling window, so a per-batch counter would leave whole
@@ -736,8 +800,9 @@ impl<'a, 'r> PairedParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
             // the eq-classes. Apply the same decoy policy here (drop decoy tids,
             // decoy-domination, --allowDecoyOrphans) and account decoy-dominated
             // fragments. SA mode already handled decoys inside finalize.
+            let mut decoy_dominated = false;
             if sh.sketch && sh.salmon.info().num_decoys > 0 {
-                let decoy_dominated =
+                decoy_dominated =
                     salmon_map::filter_sketch_decoys(&mut placements, sh.salmon, &sh.map_cfg.score);
                 if decoy_dominated {
                     counters.decoy += 1;
@@ -748,11 +813,13 @@ impl<'a, 'r> PairedParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
             if placements.len() > sh.max_read_occ {
                 placements.clear();
             }
-            if placements.is_empty() && sh.unmapped_names.is_some() {
-                push_unmapped_name(unmapped, r1.id());
-            }
             if !sh.sketch {
-                accumulate_vm_stats(placements.is_empty(), counters);
+                decoy_dominated = accumulate_vm_stats(placements.is_empty(), counters);
+            }
+            if sh.unmapped_names.is_some() {
+                if let Some(status) = unmapped_status(&placements, decoy_dominated) {
+                    push_unmapped_name(unmapped, r1.id(), status);
+                }
             }
             if sh.sam.is_some() && !placements.is_empty() {
                 crate::sam::write_fragment(
@@ -777,12 +844,13 @@ impl<'a, 'r> PairedParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
             }
             if let (Some(rad), Some(buf)) = (sh.rad, rad_buf.as_mut()) {
                 if !placements.is_empty() {
-                    let rec = build_rad_record(&placements);
+                    let rec = build_rad_record(&placements, std::mem::take(&mut rad_hits));
                     buf.write(&rec, rad.context()).map_err(|e| {
                         paraseq::Error::from(std::io::Error::other(format!(
                             "serializing RAD record: {e:#}"
                         )))
                     })?;
+                    rad_hits = rec.hits;
                 }
             }
             if let Some(acc) = sh.discrete_fld {
@@ -844,6 +912,8 @@ impl<'a, 'r> ParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
         }
         // Reused across the batch's reads (the `*_into` calls clear it).
         let mut placements: Vec<ScoredMapping> = Vec::new();
+        // likewise the RAD record's hits
+        let mut rad_hits = Vec::new();
         for rec in records {
             busy.tick(); // see the paired-end loop
             let s = rec.seq();
@@ -871,8 +941,9 @@ impl<'a, 'r> ParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
             }
             // Sketch decoy policy (see the paired-end branch): drop decoy tids /
             // decoy-dominated fragments that SA mode handles inside finalize.
+            let mut decoy_dominated = false;
             if sh.sketch && sh.salmon.info().num_decoys > 0 {
-                let decoy_dominated =
+                decoy_dominated =
                     salmon_map::filter_sketch_decoys(&mut placements, sh.salmon, &sh.map_cfg.score);
                 if decoy_dominated {
                     counters.decoy += 1;
@@ -881,11 +952,13 @@ impl<'a, 'r> ParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
             if placements.len() > sh.max_read_occ {
                 placements.clear();
             }
-            if placements.is_empty() && sh.unmapped_names.is_some() {
-                push_unmapped_name(unmapped, rec.id());
-            }
             if !sh.sketch {
-                accumulate_vm_stats(placements.is_empty(), counters);
+                decoy_dominated = accumulate_vm_stats(placements.is_empty(), counters);
+            }
+            if sh.unmapped_names.is_some() {
+                if let Some(status) = unmapped_status(&placements, decoy_dominated) {
+                    push_unmapped_name(unmapped, rec.id(), status);
+                }
             }
             if sh.sam.is_some() && !placements.is_empty() {
                 crate::sam::write_fragment(
@@ -904,12 +977,13 @@ impl<'a, 'r> ParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
             }
             if let (Some(rad), Some(buf)) = (sh.rad, rad_buf.as_mut()) {
                 if !placements.is_empty() {
-                    let radrec = build_rad_record(&placements);
+                    let radrec = build_rad_record(&placements, std::mem::take(&mut rad_hits));
                     buf.write(&radrec, rad.context()).map_err(|e| {
                         paraseq::Error::from(std::io::Error::other(format!(
                             "serializing RAD record: {e:#}"
                         )))
                     })?;
+                    rad_hits = radrec.hits;
                 }
             }
             if let Some(acc) = sh.discrete_fld {
@@ -945,6 +1019,8 @@ impl<'a, 'r> ParallelProcessor<RefRecord<'r>> for QuantProcessor<'a> {
 fn flush_processed(proc: &mut QuantProcessor) {
     let n = std::mem::take(&mut proc.counters.processed);
     proc.shared.num_processed.fetch_add(n, Ordering::Relaxed);
+    let n = std::mem::take(&mut proc.counters.mapped);
+    proc.shared.num_mapped.fetch_add(n, Ordering::Relaxed);
 }
 
 /// Flush this thread's accumulated SAM buffer to the shared writer (under lock).
@@ -977,42 +1053,43 @@ fn flush_bam(proc: &mut QuantProcessor) -> paraseq::Result<()> {
 /// fragment length and the mate strand for proper pairs, the unpaired sentinel
 /// otherwise. `score` is recorded for the selective-alignment profile and
 /// ignored when writing the sketch profile.
-fn build_rad_record(placements: &[ScoredMapping]) -> salmon_rad::SalmonBulkRecord {
-    let hits = placements
-        .iter()
-        .map(|m| {
-            let paired = m.status == MateStatus::PairedEndPaired;
-            // Shared bulk frag_len/pos convention (see RadHit::for_placement):
-            // proper pair → real fragment_len; orphan/SE → the mapped mate's
-            // read_len in the slot, so the reader recovers the bounded-CMF orphan
-            // weight rather than a flat penalty.
-            //
-            // `pos` is the fragment's leftmost base for a proper pair and the
-            // mapped read's LEFTMOST base for an orphan / single-end hit: the
-            // reader derives a reverse read's 5' end as `pos + read_len - 1` and
-            // its ambiguous-length bound as `pos + read_len`. `ref_pos` is the
-            // read's 5' end (the rightmost base for a reverse read), so it must
-            // not be written for unpaired hits; `fw_pos`/`rc_pos` carry the
-            // leftmost on the read's own strand.
-            let pos = if paired {
-                m.ref_pos
-            } else if m.is_fw {
-                m.fw_pos
-            } else {
-                m.rc_pos
-            };
-            salmon_rad::RadHit::for_placement(
-                m.tid,
-                m.is_fw,
-                m.r2_fw,
-                pos,
-                paired,
-                m.fragment_len,
-                m.read_len,
-                m.score,
-            )
-        })
-        .collect();
+fn build_rad_record(
+    placements: &[ScoredMapping],
+    mut hits: Vec<salmon_rad::RadHit>,
+) -> salmon_rad::SalmonBulkRecord {
+    hits.clear();
+    hits.extend(placements.iter().map(|m| {
+        let paired = m.status == MateStatus::PairedEndPaired;
+        // Shared bulk frag_len/pos convention (see RadHit::for_placement):
+        // proper pair → real fragment_len; orphan/SE → the mapped mate's
+        // read_len in the slot, so the reader recovers the bounded-CMF orphan
+        // weight rather than a flat penalty.
+        //
+        // `pos` is the fragment's leftmost base for a proper pair and the
+        // mapped read's LEFTMOST base for an orphan / single-end hit: the
+        // reader derives a reverse read's 5' end as `pos + read_len - 1` and
+        // its ambiguous-length bound as `pos + read_len`. `ref_pos` is the
+        // read's 5' end (the rightmost base for a reverse read), so it must
+        // not be written for unpaired hits; `fw_pos`/`rc_pos` carry the
+        // leftmost on the read's own strand.
+        let pos = if paired {
+            m.ref_pos
+        } else if m.is_fw {
+            m.fw_pos
+        } else {
+            m.rc_pos
+        };
+        salmon_rad::RadHit::for_placement(
+            m.tid,
+            m.is_fw,
+            m.r2_fw,
+            pos,
+            paired,
+            m.fragment_len,
+            m.read_len,
+            m.score,
+        )
+    }));
     salmon_rad::SalmonBulkRecord::from_placements(placements.iter().map(|m| m.status), hits)
 }
 
@@ -1075,7 +1152,7 @@ mod rad_record_tests {
             MateStatus::PairedEndRight,
         ] {
             for is_fw in [true, false] {
-                let rec = build_rad_record(&[mapping(status, is_fw, 300, 76)]);
+                let rec = build_rad_record(&[mapping(status, is_fw, 300, 76)], Vec::new());
                 assert_eq!(rec.hits[0].pos, 300, "{status:?} fw={is_fw}");
                 assert_eq!(rec.hits[0].frag_len, 76);
             }
@@ -1090,7 +1167,7 @@ mod rad_record_tests {
         m.fragment_len = 250;
         m.fw_pos = 120;
         m.rc_pos = 369;
-        let rec = build_rad_record(&[m]);
+        let rec = build_rad_record(&[m], Vec::new());
         assert_eq!((rec.hits[0].pos, rec.hits[0].frag_len), (120, 250));
     }
 }

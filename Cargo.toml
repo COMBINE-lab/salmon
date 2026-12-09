@@ -73,7 +73,7 @@ clap = { version = "4", features = ["derive"] }
 # hashing of reference sequences/names for index provenance
 sha2 = "0.11"
 # COMBINE-lab dependencies, from crates.io.
-cf1-rs = "0.6.1"
+cf1-rs = "0.6.2"
 # Published SSHash 0.8.2, arena-backed reference names, and upstream paraseq.
 # `rapidgzip` retains the parallel decoder and exact busy-time accounting used
 # by the adaptive thread broker to share the execution budget with mapping.
@@ -85,7 +85,7 @@ thread-broker = "0.1.0"
 # Named directly only to hold the decoder pool for the run's lifetime; the
 # decoding itself is driven through piscem-rs. Must match the version piscem-rs
 # resolves, or the pool handed to `open_input_pooled` would be a different type.
-rapidgzip-core = "0.3.1"
+rapidgzip-core = "0.3.2"
 # RAD-format I/O (chunk compression + backpatchable file tags); the `zstd`
 # feature enables zstd-compressed RAD chunks (lz4 is always available).
 libradicl = { version = "0.21.2", default-features = false, features = ["zstd"] }

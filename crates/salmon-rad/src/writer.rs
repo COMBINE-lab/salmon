@@ -400,6 +400,9 @@ impl FragmentChunkBuf {
         // `mem::replace` swaps a fresh buffer into place and hands back the old
         // one, so the caller gets ownership of the finished bytes without
         // copying and this buffer is immediately usable again.
+        // a batch's chunk is far above the initial capacity: start the next
+        // one at the largest seen, not at a size it regrows from every batch
+        self.cap = self.cap.max(self.buf.byte_len());
         std::mem::replace(&mut self.buf, ChunkBuf::with_capacity(self.cap))
             .into_bytes_with_codec(self.codec)
     }

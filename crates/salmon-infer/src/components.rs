@@ -127,7 +127,7 @@ impl<'p> ComponentPlan<'p> {
         };
         match stop {
             EmStop::Global => Self::with_pull_min(p, counts, pull_min, false),
-            EmStop::Projected => Self {
+            EmStop::Projected | EmStop::Componentwise => Self {
                 lazy_pull_min: pull_min,
                 ..Self::with_pull_min(p, counts, usize::MAX, true)
             },
@@ -809,7 +809,8 @@ pub(crate) struct Settings {
     /// skips, always taken, are compiled out (bit-identical either way).
     pub(crate) guard_zero_et: bool,
     /// When a run stops: [`EmStop::Global`] runs [`run_tiled`],
-    /// [`EmStop::Projected`] [`run_projected`].
+    /// [`EmStop::Projected`] and [`EmStop::Componentwise`] [`run_projected`]
+    /// (the latter without its projection test).
     pub(crate) stop: EmStop,
 }
 
@@ -830,6 +831,12 @@ pub struct ComponentSummary {
     pub total_reads: f64,
     /// median, over components, of the iterations each ran
     pub median_iters: u32,
+    /// [`EmStop::Global`] only: the criterion held at its very first check, at
+    /// `min_iter`, while the last step still moved some transcript by more than
+    /// a tenth of the tolerance. On a small run, a slow drift can stay under the
+    /// per-iteration tolerance from the start, so this marks a run that stopped
+    /// because the check was allowed to engage, not because it had converged.
+    pub stopped_at_min_iter: bool,
 }
 
 impl ComponentSummary {
@@ -839,6 +846,7 @@ impl ComponentSummary {
             stop_rule: match self.stop {
                 EmStop::Projected => "projected",
                 EmStop::Global => "global",
+                EmStop::Componentwise => "componentwise",
             }
             .to_string(),
             num_components: self.num_components,
@@ -846,6 +854,7 @@ impl ComponentSummary {
             num_at_max_iter: self.num_at_max_iter,
             fraction_reads_at_max_iter: self.fraction_at_max_iter(),
             median_iterations: self.median_iters,
+            stopped_at_min_iter: self.stopped_at_min_iter,
         }
     }
 
@@ -860,7 +869,7 @@ impl ComponentSummary {
 
     /// One line for the run log, given the most iterations any component ran;
     /// `true` when it deserves a warning (some component never met salmon's
-    /// criterion).
+    /// criterion, or a global run stopped at its minimum while still moving).
     pub fn describe(&self, iters: u32) -> (String, bool) {
         let pct = |n: f64| 100.0 * n / self.total_reads.max(1.0);
         let mut line = match self.stop {
@@ -868,7 +877,7 @@ impl ComponentSummary {
                 "EM: {} iterations over {} connected components (stopping rule: global)",
                 iters, self.num_components
             ),
-            EmStop::Projected => format!(
+            EmStop::Projected | EmStop::Componentwise => format!(
                 "EM: {} connected components, each iterated until it converged \
                  (median {} iterations, most {})",
                 self.num_components, self.median_iters, iters
@@ -889,7 +898,14 @@ impl ComponentSummary {
                 iters
             );
         }
-        (line, self.num_unconverged > 0)
+        if self.stopped_at_min_iter {
+            line += &format!(
+                "; the convergence test passed at its first check, at the {iters}-iteration \
+                 minimum, while estimates were still moving, so they may be far from \
+                 converged (--stopRule projected iterates each component until it converges)"
+            );
+        }
+        (line, self.num_unconverged > 0 || self.stopped_at_min_iter)
     }
 }
 
@@ -1011,7 +1027,7 @@ pub(crate) fn run(
     let total_reads = reads.iter().sum();
     let (iters, converged, summary) = match set.stop {
         EmStop::Global => {
-            let (it, ok) = run_tiled(plan, &mut states, set);
+            let (it, ok, last) = run_tiled(plan, &mut states, set);
             // Cut off by the cap: only the components whose own criterion still
             // failed held the run up, and each knows from its last step.
             let capped = states.iter().filter(|(_, s)| !ok && s.changed);
@@ -1023,10 +1039,17 @@ pub(crate) fn run(
                 reads_at_max_iter: capped.map(|(c, _)| reads[*c]).sum(),
                 total_reads,
                 median_iters: it,
+                // `run_tiled` checks first at exactly `min_iter`, so stopping
+                // there means the first check passed. `min_iter == max_iter` is
+                // a fixed-length run (the bias seed), which claims nothing.
+                stopped_at_min_iter: ok
+                    && it == set.min_iter
+                    && set.min_iter < set.max_iter
+                    && last > set.tol / 10.0,
             };
             (it, ok, summary)
         }
-        EmStop::Projected => {
+        EmStop::Projected | EmStop::Componentwise => {
             let ends = run_projected(plan, &mut states, set);
             let mut iters: Vec<u32> = ends.iter().map(|e| e.iters).collect();
             iters.sort_unstable();
@@ -1039,6 +1062,7 @@ pub(crate) fn run(
                 reads_at_max_iter: capped.map(|e| reads[e.comp]).sum(),
                 total_reads,
                 median_iters: iters.get(iters.len() / 2).copied().unwrap_or(0),
+                stopped_at_min_iter: false,
             };
             let max = iters.last().copied().unwrap_or(0);
             (max, summary.num_unconverged == 0, summary)
@@ -1064,9 +1088,9 @@ fn run_tiled(
     plan: &ComponentPlan,
     states: &mut [(usize, CompState)],
     set: &Settings,
-) -> (u32, bool) {
+) -> (u32, bool, f64) {
     if states.is_empty() {
-        return (0, false);
+        return (0, false, f64::NEG_INFINITY);
     }
     // Batch boundaries over the (component-ordered) states.
     let mut bounds = vec![0usize];
@@ -1082,6 +1106,7 @@ fn run_tiled(
         bounds.push(states.len());
     }
     let mut it = 0u32;
+    let mut d = f64::NEG_INFINITY;
     while it < set.max_iter {
         let cap = TILE.min(set.max_iter - it);
         let w = (0..states.len())
@@ -1133,12 +1158,12 @@ fn run_tiled(
                 .fold(f64::NEG_INFINITY, max_of)
         };
         it += taken;
-        let d = max_of(dw, others);
+        d = max_of(dw, others);
         if it >= set.min_iter && d < set.tol {
-            return (it, true);
+            return (it, true, d);
         }
     }
-    (it, false)
+    (it, false, d)
 }
 
 /// Each component iterated on its own until salmon's criterion holds over its
@@ -1486,7 +1511,8 @@ fn run_projected_lent(
                 if d < set.tol {
                     met = true;
                     let rho = ratios.iter().copied().fold(0.0f64, f64::max).min(RATE_CAP);
-                    if l1 / (1.0 - rho) < PROJECTED_EPS * mass {
+                    // Componentwise stops on the criterion alone.
+                    if set.stop == EmStop::Componentwise || l1 / (1.0 - rho) < PROJECTED_EPS * mass {
                         break 'iterate CompEnd {
                             comp: c,
                             iters: it,
@@ -2031,6 +2057,110 @@ mod tests {
         assert_eq!(summary.num_at_max_iter, 1);
         assert_eq!(summary.reads_at_max_iter, 90.0);
         assert_eq!(summary.total_reads, 100_170.0);
+    }
+
+    /// A global run whose test passes at its first check while a near-identical
+    /// pair is still drifting is flagged as stopped at its minimum; a run with
+    /// nothing left to move, or one that iterates past the minimum, is not.
+    #[test]
+    fn a_global_run_that_stops_at_its_minimum_while_drifting_is_flagged() {
+        let run_one = |groups: &[(Vec<u32>, Vec<f64>, u64)], min_iter: u32| {
+            let b = EquivalenceClassBuilder::new();
+            for (t, w, n) in groups {
+                b.add_group(TranscriptGroup::new(t.clone()), w.clone(), *n);
+            }
+            let mut eq = b.finish();
+            eq.update_eff_lengths(&[1000.0; 2]);
+            let p = PackedEqClasses::from_collapsed(&eq, 2);
+            let (init, prior) = start(&p);
+            let mut plan = ComponentPlan::with_pull_min(&p, &p.counts, usize::MAX, false);
+            let set = Settings {
+                min_iter,
+                ..settings(false, false)
+            };
+            let (_, iters, converged, summary) = run(&mut plan, &init, &prior, &set);
+            assert!(converged);
+            (iters, summary)
+        };
+        // Shared reads dominate; the few unique ones pull the pair apart slowly.
+        // At iteration 5 its largest relative change is about 0.7% per
+        // iteration: under the 1% tolerance, but far from settled.
+        let drifting = [
+            (vec![0, 1], vec![1.0, 1.0], 10_000),
+            (vec![0], vec![1.0], 100),
+            (vec![1], vec![1.0], 30),
+        ];
+        let (iters, summary) = run_one(&drifting, 5);
+        assert_eq!(iters, 5);
+        assert!(summary.stopped_at_min_iter, "{summary:?}");
+        let (line, warn) = summary.describe(iters);
+        assert!(warn && line.contains("5-iteration minimum"), "{line}");
+        assert!(summary.to_meta().stopped_at_min_iter);
+        // Unambiguous reads: settled after one step, so nothing to flag.
+        let settled = [(vec![0], vec![1.0], 500), (vec![1], vec![1.0], 300)];
+        let (iters, summary) = run_one(&settled, 5);
+        assert_eq!(iters, 5);
+        assert!(!summary.stopped_at_min_iter, "{summary:?}");
+        assert!(!summary.describe(iters).1);
+        // Moving faster (about 1.8% at iteration 5), the pair fails the first
+        // check and stops later, on the test itself: not flagged.
+        let faster = [
+            (vec![0, 1], vec![1.0, 1.0], 10_000),
+            (vec![0], vec![1.0], 300),
+            (vec![1], vec![1.0], 100),
+        ];
+        let (iters, summary) = run_one(&faster, 5);
+        assert!(iters > 5);
+        assert!(!summary.stopped_at_min_iter, "{summary:?}");
+    }
+
+    /// Componentwise is the global test applied per component: a component
+    /// that settled at once stops at `min_iter` while a drifting one runs on,
+    /// and the drifting one stops at the same iteration, with the same values,
+    /// as a global run, where it is the one that holds everything up.
+    #[test]
+    fn componentwise_stops_each_component_on_the_global_test() {
+        let b = EquivalenceClassBuilder::new();
+        // Component {0, 1}: a near-identical pair still drifting ~0.7% per
+        // iteration at iteration 5. Component {2}: unique reads, settled.
+        b.add_group(TranscriptGroup::new(vec![0, 1]), vec![1.0, 1.0], 10_000);
+        b.add_group(TranscriptGroup::new(vec![0]), vec![1.0], 300);
+        b.add_group(TranscriptGroup::new(vec![1]), vec![1.0], 100);
+        b.add_group(TranscriptGroup::new(vec![2]), vec![1.0], 500);
+        let mut eq = b.finish();
+        eq.update_eff_lengths(&[1000.0; 3]);
+        let p = PackedEqClasses::from_collapsed(&eq, 3);
+        let (init, prior) = start(&p);
+        let go = |stop| {
+            let mut plan = ComponentPlan::new(&p, &p.counts, false, stop);
+            let set = Settings {
+                stop,
+                min_iter: 5,
+                ..settings(false, false)
+            };
+            run(&mut plan, &init, &prior, &set)
+        };
+        let (global, g_iters, g_ok, _) = go(EmStop::Global);
+        let (comp, c_iters, c_ok, summary) = go(EmStop::Componentwise);
+        assert!(g_ok && c_ok);
+        assert!(g_iters > 5, "the pair must outlast the minimum: {g_iters}");
+        assert_eq!(c_iters, g_iters, "the slowest component sets both");
+        assert_eq!(summary.num_components, 2);
+        assert_eq!(summary.stop, EmStop::Componentwise);
+        for t in 0..3 {
+            assert!(
+                (comp[t] - global[t]).abs() < 1e-9,
+                "t{t}: {} vs {}",
+                comp[t],
+                global[t]
+            );
+        }
+        // The projection would keep the pair iterating well past this point.
+        let (_, p_iters, _, _) = go(EmStop::Projected);
+        assert!(
+            p_iters > c_iters,
+            "projected {p_iters} vs componentwise {c_iters}"
+        );
     }
 
     /// `exp_digamma` agrees with `statrs`'s `digamma(x).exp()` over the range

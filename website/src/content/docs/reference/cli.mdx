@@ -59,7 +59,7 @@ Quantify from FASTQ reads (reads mode, `-i`), from a transcriptome BAM
 | `-i, --index <DIR>` | Salmon index (reads mode). |
 | `-a, --alignments <BAM>` | Alignment mode: a name-grouped SAM or BAM of reads aligned to the transcriptome, from a file or a stream (see [Reading from streams](#reading-from-streams)). The format is detected from content, not the extension. The records of one read must be adjacent (`samtools collate`); a BAM where they mostly are not is refused. Unmapped records may stay in: they count toward `percent_mapped`. With `--annotation`, a genome-aligned BAM instead (see below). |
 | `--annotation <GTF\|GFF>` | Genome-alignment mode: project a genome-aligned BAM into transcriptome coordinates via this annotation. See [genome-alignment quantification](../../guides/genome-projection/). |
-| `--genome <FASTA>` | Genome FASTA (genome mode); enables bias correction by reconstructing transcript sequences from exon slices. |
+| `--genome <FASTA>` | Genome FASTA (genome mode); enables `--seqBias`/`--gcBias` by reconstructing transcript sequences from exon slices (`--posBias` does not need it). |
 | `--juncMissDiscount <f>` | Penalty for an unannotated splice junction in genome projection (default `1.0` = none). |
 | `--rad <RAD>` | RAD mode: quantify a RAD file of mappings (salmon `--writeRad` **or** piscem `map-bulk`/sketch output) directly. No `-i` needed — reference names travel in the RAD header. See [RAD I/O & deterministic quantification](../../guides/rad-and-determinism/). |
 | `--fldPolicy <baked\|derive\|prior>` | `--rad` only: where the fragment-length distribution comes from. `baked` (default) reproduces the run that wrote the RAD; `derive` rebuilds it from the RAD; `prior` puts `--fldMean`/`--fldSD` in sole control. See [RAD I/O & determinism](../../guides/rad-and-determinism/#fragment-length-distribution---fldpolicy). |
@@ -152,7 +152,7 @@ at once and says so; the default `AS` scoring needs one pass.
 | `--ma/--mp/--go/--ge` | Match score / mismatch / gap-open / gap-extend. |
 | `--orphanChainSubThresh <f>` | Orphan chain pruning (default `0.0` = align all). |
 | `--noErrorModel` | Disable the alignment error model (overrides `--errorModel`; alignment mode already scores by `AS` without it). |
-| `--errorModel` | Opt in to the order-independent alignment error model in alignment mode (`-a`, needs `-t`). Off by default — alignment mode scores by the BAM `AS` tag (single pass, at least as accurate against truth); this adds a second BAM pass, so the BAM must be a regular file (not a pipe). See [deterministic alignment mode](../../guides/rad-and-determinism/#deterministic-alignment-mode--a---deterministic). |
+| `--errorModel` | Opt in to the order-independent alignment error model in alignment mode (`-a`, needs `-t`). Off by default — alignment mode scores by the BAM `AS` tag (single pass, at least as accurate against truth); this adds a second BAM pass, so the BAM must be a regular file (not a pipe). See [deterministic alignment mode](../../guides/rad-and-determinism/#deterministic-alignment-mode--a). |
 
 ### Model & bias
 
@@ -181,12 +181,18 @@ See the [RAD I/O & deterministic quantification](../../guides/rad-and-determinis
 
 ### Inference
 
+What the default optimizer settings favour, and when to change them: see
+[Optimizer defaults](../../guides/optimizers/).
+
 | Option | Description |
 | --- | --- |
 | `--useEM` | Standard EM instead of VBEM. |
-| `--meta` | Metagenomic preset: plain EM, no range-factorized eq-classes, uniform init. Overrides `--useEM`/`--rangeFactorizationBins`. |
-| `--rangeFactorizationBins <N>` | Range-factorization bins (`0` disables). Default `4`. |
-| `--numBootstraps <N>` | Bootstrap replicates for posterior uncertainty. |
+| `--vbPrior <f>` | VBEM Dirichlet prior. Default `0.01` per transcript, or `1e-5` per nucleotide with `--perNucleotidePrior` (salmon ≤ 2.12 used `0.01` per nucleotide there). Smaller values give sparser estimates: more transcripts with little unique evidence are set to zero. Ignored with `--useEM`/`--meta`. |
+| `--perTranscriptPrior` / `--perNucleotidePrior` | Whether `--vbPrior` is per transcript (default) or per nucleotide, i.e. scaled by effective length. |
+| `--stopRule <RULE>` | When EM/VBEM stops iterating: `projected` (default with VBEM) or `global` (default with `--useEM`). `projected` stops each connected component once the relative-change criterion holds over it and its projected remaining movement is below 0.1% of its fragments, so each runs until it converges. `global` stops all transcripts together at the first iteration, after at least 100, where the criterion holds over all of them, as salmon 1.x does (2.0–2.8 used a minimum of 50). On a small run that test can pass at its first check while a family of near-identical isoforms is still drifting; salmon then warns and records `stopped_at_min_iter`. That family's result depends on what else is quantified in the same run. No effect with `--emAccel`. See [`em_components`](../../reference/output-formats/#em_components--per-component-convergence). |
+| `--meta` | Metagenomic preset: plain EM, and no range factorization unless `--rangeFactorizationBins` is given. Overrides `--useEM`. Without range factorization, absent near-relatives in a database pick up fewer reads, but present strains are split slightly less accurately; see [Metagenomic quantification](../../guides/metagenomics/#range-factorization-under---meta). |
+| `--rangeFactorizationBins <N>` | Range-factorization bins (`0` disables). Default `4`, or `0` under `--meta`; an explicit value is used with `--meta` too (`--meta --rangeFactorizationBins 4` favours strain resolution over fewer false positives). |
+| `--numBootstraps <N>` | Bootstrap replicates for posterior uncertainty. Each resamples the equivalence-class counts and runs plain EM from a random start, whichever optimizer produced the point estimate (see [how bootstrap replicates are optimized](../../guides/inferential-replicates/#how-bootstrap-replicates-are-optimized)). The hidden `--legacyBootstraps` restores salmon ≤ 2.12's replicates. |
 | `--numGibbsSamples <N>` | Gibbs posterior samples (mutually exclusive with bootstraps). |
 | `--thinningFactor <N>` | Gibbs thinning factor. Default `16`. |
 | `--incompatPrior <f>` | Prior weight for strand-incompatible mappings. Default `0`. |
@@ -196,7 +202,7 @@ See the [RAD I/O & deterministic quantification](../../guides/rad-and-determinis
 | Option | Description |
 | --- | --- |
 | `--dumpEq` / `--dumpEqWeights` | Dump equivalence classes (with weights). |
-| `--writeUnmappedNames` | Write unmapped fragment names. |
+| `--writeUnmappedNames` | Write `aux_info/unmapped_names.txt`: the names of fragments that did not map, or mapped only as orphans, each with a status code (`u` unmapped, `d` decoy-dominated, `m1`/`m2`/`m12` paired-end orphans). Reads mode only. |
 | `-z, --writeMappings <FILE>` | Write per-mapping SAM records. `--writeSam` is an alias. |
 | `--writeBam <FILE>` | Write the same per-mapping records as BGZF-compressed BAM. Mutually exclusive with `--writeMappings`/`--writeSam`; records for a fragment are contiguous, but no other order is imposed. |
 | `--bamCompressThreads <N>` | BGZF compression workers for `--writeBam`. Defaults to about one per 3 mapping threads (at most 8), which balances compression against record production; see [Record order](../output-formats/#record-order). |
