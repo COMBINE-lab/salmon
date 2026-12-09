@@ -2950,9 +2950,9 @@ checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "sshash-lib"
-version = "0.8.2"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "149fa173230b293272ec741990277436feb85e7a1ff2e1836712714a2bf227de"
+checksum = "d788330f4439529837e8fa916ceaeba06cce510c1ccfdf15226b9ec62b18e556"
 dependencies = [
  "anyhow",
  "dsi-progress-logger",
@@ -3235,9 +3235,9 @@ dependencies = [
 
 [[package]]
 name = "tiny-dict"
-version = "0.8.2"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a43185143307a4e8c5fc9907631f1f3a28c1452d67cb11266cd6d928f493186b"
+checksum = "feeb8c597753b98759e4bf48214361f88edb67a010fa5c0d1a4d0911fbde501d"
 dependencies = [
  "anyhow",
  "hashbrown 0.17.2",
