@@ -187,6 +187,8 @@ What the default optimizer settings favour, and when to change them: see
 | Option | Description |
 | --- | --- |
 | `--useEM` | Standard EM instead of VBEM. |
+| `--vbPrior <f>` | VBEM Dirichlet prior. Default `0.01` per transcript, or `1e-5` per nucleotide with `--perNucleotidePrior` (salmon ≤ 2.12 used `0.01` per nucleotide there). Smaller values give sparser estimates: more transcripts with little unique evidence are set to zero. Ignored with `--useEM`/`--meta`. |
+| `--perTranscriptPrior` / `--perNucleotidePrior` | Whether `--vbPrior` is per transcript (default) or per nucleotide, i.e. scaled by effective length. |
 | `--stopRule <RULE>` | When EM/VBEM stops iterating: `projected` (default with VBEM) or `global` (default with `--useEM`). `projected` stops each connected component once the relative-change criterion holds over it and its projected remaining movement is below 0.1% of its fragments, so each runs until it converges. `global` stops all transcripts together at the first iteration, after at least 100, where the criterion holds over all of them, as salmon 1.x does (2.0–2.8 used a minimum of 50). On a small run that test can pass at its first check while a family of near-identical isoforms is still drifting; salmon then warns and records `stopped_at_min_iter`. That family's result depends on what else is quantified in the same run. No effect with `--emAccel`. See [`em_components`](../../reference/output-formats/#em_components--per-component-convergence). |
 | `--meta` | Metagenomic preset: plain EM, no range-factorized eq-classes, uniform init. Overrides `--useEM`/`--rangeFactorizationBins`. |
 | `--rangeFactorizationBins <N>` | Range-factorization bins (`0` disables). Default `4`. |
