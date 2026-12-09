@@ -254,6 +254,19 @@ fn bootstrap_mode(legacy: bool) -> salmon_quant::BootstrapMode {
     }
 }
 
+/// Range-factorization bins in effect: an explicit `--rangeFactorizationBins`
+/// always wins; otherwise 4, or 0 under the `--meta` preset.
+fn resolve_range_factorization_bins(meta: bool, explicit: Option<u32>) -> u32 {
+    explicit.unwrap_or(if meta {
+        0
+    } else {
+        DEFAULT_RANGE_FACTORIZATION_BINS
+    })
+}
+
+/// Default range-factorization bins (salmon 1.x's).
+const DEFAULT_RANGE_FACTORIZATION_BINS: u32 = 4;
+
 /// Defaults for the fragment-length prior flags. Held here (rather than in
 /// `default_value_t`) so the flags can stay `Option` and salmon can distinguish
 /// a supplied value from an inherited one — the distinction issue #1062 needs in
@@ -567,15 +580,18 @@ struct QuantArgs {
     /// interactive terminal and never when `--quiet`).
     #[arg(long = "no-progress")]
     no_progress: bool,
-    /// Metagenomic preset (salmon's `--meta`): use plain EM (not VBEM), disable
-    /// range-factorized/rich equivalence classes, and initialize abundances
-    /// uniformly — settings better suited to metagenomic references. Overrides
-    /// `--useEM`/`--rangeFactorizationBins`.
+    /// Metagenomic preset: use plain EM (not VBEM) from a uniform start, and
+    /// equivalence classes without range factorization (`--rangeFactorizationBins 0`)
+    /// unless `--rangeFactorizationBins` is given, in which case that value is
+    /// used. Overrides `--useEM`. Without range factorization, absent
+    /// near-relatives in a database pick up fewer reads; with it
+    /// (`--rangeFactorizationBins 4`), present strains are split more accurately.
     #[arg(long = "meta")]
     meta: bool,
-    /// Range-factorization bins for equivalence classes (0 disables).
-    #[arg(long = "rangeFactorizationBins", default_value_t = 4)]
-    range_factorization_bins: u32,
+    /// Range-factorization bins for equivalence classes (0 disables). Default 4,
+    /// or 0 under `--meta`.
+    #[arg(long = "rangeFactorizationBins")]
+    range_factorization_bins: Option<u32>,
     /// Prior weight for strand-incompatible mappings (0 drops them).
     #[arg(long = "incompatPrior", default_value_t = 0.0, value_parser = parse_unit_f64)]
     incompat_prior: f64,
@@ -2357,10 +2373,12 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
             );
         }
     }
-    // `--meta` (metagenomic preset) forces plain EM (no VBEM) and disables rich /
-    // range-factorized equivalence classes, matching salmon's --meta. salmon's
-    // preset also sets initUniform; the Rust offline EM already initializes
-    // uniformly, so that part is inherent. --meta overrides --useEM/--rangeFactorizationBins.
+    // `--meta` (metagenomic preset) forces plain EM (no VBEM) and, by default,
+    // equivalence classes without range factorization. salmon 1.x's preset also
+    // set initUniform, which the offline EM here always does, and
+    // noRichEqClasses (every within-class weight set to 1). The port mapped the
+    // latter to zero range-factorization bins, which still pools the weights
+    // rather than dropping them. An explicit --rangeFactorizationBins is honoured.
     let use_vbem = !args.use_em && !args.meta;
     if use_vbem && args.em_accel == EmAccelArg::Daarem {
         anyhow::bail!(
@@ -2368,14 +2386,17 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
              default optimizer, use --emAccel none or squarem"
         );
     }
-    let range_factorization_bins = if args.meta {
-        0
-    } else {
-        args.range_factorization_bins
-    };
+    let range_factorization_bins =
+        resolve_range_factorization_bins(args.meta, args.range_factorization_bins);
     if args.meta {
         tracing::info!(
-            "--meta: metagenomic preset (plain EM, no range-factorized equivalence classes, uniform init)"
+            "--meta: metagenomic preset (plain EM, uniform init, {} range-factorization bins{})",
+            range_factorization_bins,
+            if args.range_factorization_bins.is_some() {
+                " as given"
+            } else {
+                ""
+            }
         );
     }
     // Alignment-based mode: quantify directly from a BAM.
@@ -3391,6 +3412,21 @@ mod tests {
             Command::Quant(args) => Ok(args),
             _ => unreachable!("parsed a non-quant subcommand"),
         }
+    }
+
+    /// `--meta` defaults to no range factorization but no longer overrides an
+    /// explicit `--rangeFactorizationBins`, which used to be ignored silently.
+    #[test]
+    fn meta_honours_an_explicit_range_factorization_bins() {
+        let bins = |extra: &[&str]| {
+            let a = quant_args(extra).unwrap();
+            resolve_range_factorization_bins(a.meta, a.range_factorization_bins)
+        };
+        assert_eq!(bins(&[]), 4);
+        assert_eq!(bins(&["--rangeFactorizationBins", "0"]), 0);
+        assert_eq!(bins(&["--rangeFactorizationBins", "7"]), 7);
+        assert_eq!(bins(&["--meta"]), 0);
+        assert_eq!(bins(&["--meta", "--rangeFactorizationBins", "4"]), 4);
     }
 
     /// `--stopRule` is a supported option: without it each optimizer keeps its
