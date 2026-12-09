@@ -241,6 +241,28 @@ fn apply_stop_rule(em: &mut salmon_quant::EmOptions, rule: Option<EmStopArg>) {
     }
 }
 
+/// VBEM prior per transcript when `--vbPrior` is not given.
+const DEFAULT_VB_PRIOR: f64 = 0.01;
+
+/// VBEM prior per nucleotide when `--perNucleotidePrior` is given without
+/// `--vbPrior` (salmon 1.x's value). A 2 kb transcript gets about 0.02.
+///
+/// Reusing the per-transcript default here, as salmon ≤ 2.12 did, gave that
+/// transcript about 20 pseudo-reads: on a 10M-pair simulation every
+/// transcript came out nonzero, Spearman against the truth fell from 0.93 to
+/// 0.37, and 13% of TPM went to absent transcripts.
+const DEFAULT_PER_NUCLEOTIDE_PRIOR: f64 = 1e-5;
+
+/// The VBEM prior in effect: the user's `--vbPrior`, else the default for the
+/// prior's unit.
+fn resolve_vb_prior(given: Option<f64>, per_nucleotide: bool) -> f64 {
+    given.unwrap_or(if per_nucleotide {
+        DEFAULT_PER_NUCLEOTIDE_PRIOR
+    } else {
+        DEFAULT_VB_PRIOR
+    })
+}
+
 /// Minimum EM/VBEM iterations under the global stopping rule (salmon 1.x's).
 const GLOBAL_RULE_MIN_ITER: u32 = 100;
 
@@ -784,9 +806,14 @@ struct QuantArgs {
     /// (repetitive-hit guard; salmon's `maxOccsPerHit`).
     #[arg(long = "maxOccsPerHit")]
     max_occs_per_hit: Option<usize>,
-    /// VBEM per-feature Dirichlet prior weight.
-    #[arg(long = "vbPrior", default_value_t = 1e-2, value_parser = parse_positive_f64)]
-    vb_prior: f64,
+    /// VBEM Dirichlet prior weight [default: 0.01 per transcript, or 1e-5 per
+    /// nucleotide with --perNucleotidePrior].
+    ///
+    /// Smaller values make the estimate sparser: more transcripts with little
+    /// unique evidence are set to zero.
+    // `Option` so the default can depend on --perNucleotidePrior, as in salmon 1.x.
+    #[arg(long = "vbPrior", value_parser = parse_positive_f64)]
+    vb_prior: Option<f64>,
     /// EM/VBEM convergence acceleration. `squarem` needs fewer M-steps for a given
     /// accuracy (with VBEM it pays off at tighter tolerances); `daarem` requires
     /// `--useEM` and is the fastest option there. Neither is byte-identical to
@@ -849,7 +876,8 @@ struct QuantArgs {
     /// Interpret --vbPrior as a per-transcript prior (salmon's default).
     #[arg(long = "perTranscriptPrior")]
     per_transcript_prior: bool,
-    /// Interpret --vbPrior as a per-nucleotide prior (scaled by effective length).
+    /// Interpret --vbPrior as a per-nucleotide prior (scaled by effective
+    /// length). Without --vbPrior the prior is then 1e-5 per nucleotide.
     #[arg(long = "perNucleotidePrior", conflicts_with = "per_transcript_prior")]
     per_nucleotide_prior: bool,
     /// Significant digits for the EffectiveLength and NumReads columns of quant.sf.
@@ -2362,6 +2390,7 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     // preset also sets initUniform; the Rust offline EM already initializes
     // uniformly, so that part is inherent. --meta overrides --useEM/--rangeFactorizationBins.
     let use_vbem = !args.use_em && !args.meta;
+    let vb_prior = resolve_vb_prior(args.vb_prior, args.per_nucleotide_prior);
     if use_vbem && args.em_accel == EmAccelArg::Daarem {
         anyhow::bail!(
             "--emAccel daarem requires plain EM (--useEM or --meta); with VBEM, the \
@@ -2424,7 +2453,7 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
         opts.pos_bias = args.pos_bias;
         opts.bias_seed_em_iters = args.bias_seed_em_iters;
         opts.incompat_prior = args.incompat_prior;
-        opts.em.vb_prior = args.vb_prior;
+        opts.em.vb_prior = vb_prior;
         opts.em.per_nucleotide_prior = args.per_nucleotide_prior;
         opts.em.accel = args.em_accel.into();
         opts.em.bootstrap = bootstrap_mode(args.legacy_bootstraps);
@@ -2607,7 +2636,7 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
         opts.bias_seed_em_iters = args.bias_seed_em_iters;
         opts.score_exp = args.score_exp.unwrap_or(1.0);
         opts.incompat_prior = args.incompat_prior;
-        opts.em.vb_prior = args.vb_prior;
+        opts.em.vb_prior = vb_prior;
         opts.em.per_nucleotide_prior = args.per_nucleotide_prior;
         opts.em.accel = args.em_accel.into();
         opts.em.bootstrap = bootstrap_mode(args.legacy_bootstraps);
@@ -2968,7 +2997,7 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     opts.map_config.collect.consensus_fraction = 1.0 - args.consensus_slack.unwrap_or(0.35);
     opts.map_config.collect.max_hit_occ = args.max_occs_per_hit.unwrap_or(1000);
     // inference + fragment-length-distribution knobs
-    opts.em.vb_prior = args.vb_prior;
+    opts.em.vb_prior = vb_prior;
     opts.em.per_nucleotide_prior = args.per_nucleotide_prior;
     opts.em.accel = args.em_accel.into();
     opts.em.bootstrap = bootstrap_mode(args.legacy_bootstraps);
@@ -3413,6 +3442,27 @@ mod tests {
             (EmStop::Projected, EmStop::Projected)
         );
         assert!(quant_args(&["--stopRule", "componentwise"]).is_err());
+    }
+
+    /// The VB prior defaults to 0.01 per transcript, or 1e-5 per nucleotide under
+    /// --perNucleotidePrior (not 0.01 per nucleotide, which gives a 2 kb
+    /// transcript a prior of about 20 reads); a given value is used as is in
+    /// either unit, and the library default matches the CLI's.
+    #[test]
+    fn vb_prior_default_depends_on_its_unit() {
+        let prior = |extra: &[&str]| {
+            let a = quant_args(extra).unwrap();
+            resolve_vb_prior(a.vb_prior, a.per_nucleotide_prior)
+        };
+        assert_eq!(prior(&[]), 0.01);
+        assert_eq!(prior(&["--perTranscriptPrior"]), 0.01);
+        assert_eq!(prior(&["--perNucleotidePrior"]), 1e-5);
+        assert_eq!(prior(&["--vbPrior", "0.1"]), 0.1);
+        assert_eq!(
+            prior(&["--perNucleotidePrior", "--vbPrior", "0.003"]),
+            0.003
+        );
+        assert_eq!(salmon_quant::EmOptions::default().vb_prior, prior(&[]));
     }
 
     /// The global rule runs at least salmon 1.x's 100 iterations; everything
