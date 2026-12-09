@@ -86,7 +86,10 @@ The replicates' mean stays close to the point estimate, but not equal to it: an
 isoform the point estimate zeroes can carry mass in some replicates. That is the
 uncertainty they report, not a second estimate.
 
-The replicates take about twice as long as before. To reproduce replicates from
+The trade-off is absolute calibration: the 95% intervals covered the true
+counts 1–2 points less often than before in simulations. The gain is in where
+the uncertainty sits, not in overall coverage. The replicates also take about
+twice as long as before. To reproduce replicates from
 salmon 2.12 or earlier, pass the hidden flag `--legacyBootstraps`.
 
 ## What replicates do not measure

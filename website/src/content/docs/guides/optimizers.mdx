@@ -1,0 +1,46 @@
+---
+title: Optimizer defaults
+description: What salmon's default optimizer settings favour, and how to choose otherwise.
+---
+
+## VBEM (default)
+
+The default runs VBEM with a prior of `0.01` per transcript, and stops each
+connected component once it has converged (`--stopRule projected`).
+
+**Why 0.01 and not a larger prior.** A smaller prior gives sparser estimates:
+more transcripts with little evidence of their own are set to zero.
+
+- A prior of `0.1` predicted held-out reads slightly better.
+- It did no better against simulated truth, differential expression, Trinity's
+  filter or gene-level counts.
+- It made the EM step 24–55% slower.
+
+## Plain EM (`--useEM`)
+
+Plain EM stops all transcripts together, at the first iteration (at least 100)
+where every one has changed by less than 1% (`--stopRule global`). No
+accelerator is used.
+
+**Why it doesn't run to full convergence.** Converging plain EM, with
+`--emAccel daarem` or `--stopRule projected`, matched simulated truth better.
+On real data it did slightly worse:
+
+- fewer transcripts were consistent across the SEQC titration;
+- it agreed less with long-read counts (SG-NEx).
+
+Converging also changes results relative to salmon 1.x, which `--useEM` now
+reproduces. As for speed:
+
+- `--stopRule projected` was 2.6–3.9× slower on large real samples.
+- `--emAccel daarem` was faster on large samples but slower on small ones.
+
+Use `--emAccel daarem` if you want plain EM run to convergence.
+
+## Bootstrap replicates
+
+Replicates run plain EM from a random start, whichever optimizer produced the
+point estimate. This keeps differential-expression tests near their nominal
+false discovery rate, at the cost of slightly lower absolute coverage and about
+twice the run time. See
+[how bootstrap replicates are optimized](../inferential-replicates/#how-bootstrap-replicates-are-optimized).
