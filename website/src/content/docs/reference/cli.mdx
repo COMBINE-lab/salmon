@@ -150,6 +150,9 @@ at once and says so; the default `AS` scoring needs one pass.
 | `--allowDovetail` | Pair every inward dovetail (mates of a short insert that extend past each other's 5′ end). Without it, selective alignment still pairs a dovetail whose overhang is at most 32 bases (since 2.12.0). In selective alignment, the bases past the other mate's 5′ end are soft-clipped and score nothing. |
 | `--minScoreFraction <f>` | Min alignment score as a fraction of perfect. Default `0.65`. |
 | `--ma/--mp/--go/--ge` | Match score / mismatch / gap-open / gap-extend. |
+| `--softclipOverhangs` | Clip read bases past a transcript end for free. Off by default; see [soft-clipping](../../guides/mapping-modes/#soft-clipping-off-by-default). |
+| `--softclip` | Also clip poorly aligning read ends where the transcript continues, for `--softclipPenalty`. Implies `--softclipOverhangs`. |
+| `--softclipPenalty <n>` | Score charged per `--softclip` clip. Default `10`; `0` restores the free clipping of 2.13.0 and earlier. |
 | `--orphanChainSubThresh <f>` | Orphan chain pruning (default `0.0` = align all). |
 | `--noErrorModel` | Disable the alignment error model (overrides `--errorModel`; alignment mode already scores by `AS` without it). |
 | `--errorModel` | Opt in to the order-independent alignment error model in alignment mode (`-a`, needs `-t`). Off by default — alignment mode scores by the BAM `AS` tag (single pass, at least as accurate against truth); this adds a second BAM pass, so the BAM must be a regular file (not a pipe). See [deterministic alignment mode](../../guides/rad-and-determinism/#deterministic-alignment-mode--a). |

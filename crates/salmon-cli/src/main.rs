@@ -953,14 +953,20 @@ struct QuantArgs {
     /// genome; only affects fragments that retain a transcript candidate.
     #[arg(long = "allowDecoyOrphans")]
     allow_decoy_orphans: bool,
-    /// Allow soft-clipping of read ends during selective alignment: unaligned
-    /// read-end bases are clipped rather than penalized. (salmon's --softclip)
+    /// Allow soft-clipping of read ends during selective alignment: a read end
+    /// that aligns poorly is clipped for `--softclipPenalty` instead of scored
+    /// in full. Implies --softclipOverhangs. (salmon's --softclip)
     #[arg(long = "softclip")]
     softclip: bool,
     /// Allow soft-clipping only of read bases that overhang a transcript end
     /// (a restricted form of --softclip). (salmon's --softclipOverhangs)
     #[arg(long = "softclipOverhangs")]
     softclip_overhangs: bool,
+    /// Score charged for each read end --softclip clips where the transcript
+    /// continues [default: 10]. Bases past a transcript end are clipped free.
+    /// `0` clips for free, as salmon 2.13.0 and earlier did.
+    #[arg(long = "softclipPenalty", value_parser = clap::value_parser!(u16).range(0..=1000))]
+    softclip_penalty: Option<u16>,
     /// Per-target pre-merge chain sub-optimality threshold: keep chains scoring
     /// `>= best_chain_score * thresh` (selective-alignment mode). Between 0 and 1.
     /// Rust default 0.8 (salmon's default is 0.75).
@@ -2139,6 +2145,38 @@ fn inert_in_mode_message(
     ))
 }
 
+/// Why the soft-clip flags given would do nothing in selective alignment, if
+/// they would: `--fullLengthAlignment` scores the whole read in one DP with no
+/// flank to clip, and `--softclipPenalty` only prices `--softclip`'s clips.
+fn softclip_inert_message(
+    full_length: bool,
+    softclip: bool,
+    overhangs: bool,
+    penalty: bool,
+) -> Option<String> {
+    let given: Vec<&str> = [
+        ("--softclip", softclip),
+        ("--softclipOverhangs", overhangs),
+        ("--softclipPenalty", penalty),
+    ]
+    .iter()
+    .filter_map(|&(name, passed)| passed.then_some(name))
+    .collect();
+    if full_length && !given.is_empty() {
+        return Some(format!(
+            "{} {} no effect with --fullLengthAlignment: it scores the whole read in \
+             one alignment, with no read ends to clip. Ignored.",
+            given.join(", "),
+            if given.len() == 1 { "has" } else { "have" }
+        ));
+    }
+    (penalty && !softclip).then(|| {
+        "--softclipPenalty has no effect without --softclip: it prices only --softclip's \
+         clips (--softclipOverhangs clips past a transcript end for free). Ignored."
+            .to_string()
+    })
+}
+
 /// The reads-mode mapping/scoring/seeding knobs, paired with whether the user
 /// passed each. Every one of these configures salmon's own mapper, so none can
 /// apply to input that arrives already aligned (`-a`) or already mapped
@@ -2160,6 +2198,7 @@ fn reads_only_mapping_flags(args: &QuantArgs) -> Vec<(&'static str, bool)> {
         ("--minAlnProb", args.min_aln_prob.is_some()),
         ("--softclip", args.softclip),
         ("--softclipOverhangs", args.softclip_overhangs),
+        ("--softclipPenalty", args.softclip_penalty.is_some()),
         ("--sparseSeeds", args.sparse_seeds),
         ("--refMEMs", args.refmems),
         ("--uniMEMs", args.unimems),
@@ -2922,6 +2961,9 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     opts.map_config.pair.orphans_require_unmapped_mate = args.orphans_require_unmapped_mate;
     opts.map_config.align.softclip = args.softclip;
     opts.map_config.align.softclip_overhangs = args.softclip_overhangs;
+    opts.map_config.align.softclip_penalty = args
+        .softclip_penalty
+        .unwrap_or(salmon_map::DEFAULT_SOFTCLIP_PENALTY);
     opts.map_config.score.score_exp = args.score_exp.unwrap_or(1.0);
     // mapping policy (Tier 2): all default to the prior hardcoded behavior
     opts.map_config.recover_orphans = args.recover_orphans;
@@ -2982,6 +3024,7 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
             ("--recoverOrphans", args.recover_orphans),
             ("--softclip", args.softclip),
             ("--softclipOverhangs", args.softclip_overhangs),
+            ("--softclipPenalty", args.softclip_penalty.is_some()),
             ("--hardFilter", args.hard_filter),
             ("--minAlnProb", args.min_aln_prob.is_some()),
             ("--scoreExp", args.score_exp.is_some()),
@@ -3013,6 +3056,16 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
             "--sketchStrictOrphans has no effect without --sketch: selective alignment \
              governs orphans via --discardOrphansQuasi / --orphansRequireUnmappedMate"
         );
+    }
+    if !args.sketch {
+        if let Some(msg) = softclip_inert_message(
+            args.full_length_alignment,
+            args.softclip,
+            args.softclip_overhangs,
+            args.softclip_penalty.is_some(),
+        ) {
+            tracing::warn!("{msg}");
+        }
     }
     // chaining consensus + repetitive-hit guard
     opts.map_config.collect.consensus_fraction = 1.0 - args.consensus_slack.unwrap_or(0.35);
@@ -3484,6 +3537,33 @@ mod tests {
     /// --perNucleotidePrior (not 0.01 per nucleotide, which gives a 2 kb
     /// transcript a prior of about 20 reads); a given value is used as is in
     /// either unit, and the library default matches the CLI's.
+    #[test]
+    fn softclip_flags_warn_where_they_do_nothing() {
+        // Honoured: no message.
+        assert_eq!(softclip_inert_message(false, true, false, true), None);
+        assert_eq!(softclip_inert_message(false, false, true, false), None);
+        assert_eq!(softclip_inert_message(true, false, false, false), None);
+        // Full-length alignment ignores every clip flag, named in order.
+        let m = softclip_inert_message(true, true, true, false).unwrap();
+        assert!(
+            m.starts_with(
+                "--softclip, --softclipOverhangs have no effect with --fullLengthAlignment"
+            ),
+            "{m}"
+        );
+        let m = softclip_inert_message(true, false, false, true).unwrap();
+        assert!(
+            m.starts_with("--softclipPenalty has no effect with --fullLengthAlignment"),
+            "{m}"
+        );
+        // The penalty prices only --softclip.
+        let m = softclip_inert_message(false, false, true, true).unwrap();
+        assert!(
+            m.starts_with("--softclipPenalty has no effect without --softclip"),
+            "{m}"
+        );
+    }
+
     #[test]
     fn vb_prior_default_depends_on_its_unit() {
         let prior = |extra: &[&str]| {

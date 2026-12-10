@@ -56,12 +56,29 @@ pub struct AlignConfig {
     /// (`false`, salmon's default = faster). Salmon's `--fullLengthAlignment`.
     pub full_length_alignment: bool,
     /// allow soft-clipping read ends in flank extension (salmon's `--softclip`):
-    /// a read flank takes `max(mqe, mte, 0)` instead of requiring full
-    /// consumption (`mqe`). Implies [`Self::softclip_overhangs`].
+    /// a read flank takes `max(mqe, mte, -softclip_penalty)` instead of
+    /// requiring full consumption (`mqe`). Implies [`Self::softclip_overhangs`].
     pub softclip: bool,
     /// allow soft-clipping only read bases that overhang a transcript end
     /// (salmon's `--softclipOverhangs`): a read flank takes `max(mqe, mte)`.
     pub softclip_overhangs: bool,
+    /// what `--softclip` charges for clipping a read flank where the reference
+    /// continues (bases past a transcript end are always clipped free). Without
+    /// it a flank's mismatches near a read end cost nothing, and reads pick up
+    /// near-tied extra targets wherever isoforms diverge close to a read end.
+    pub softclip_penalty: u16,
+}
+
+/// Default [`AlignConfig::softclip_penalty`] (`--softclipPenalty`): five
+/// matches' worth at the default match score, close to BWA-MEM's clip penalty.
+pub const DEFAULT_SOFTCLIP_PENALTY: u16 = 10;
+
+impl AlignConfig {
+    /// The lowest score `--softclip` gives a read flank: clipping it outright.
+    #[inline]
+    fn clip_floor(&self) -> i32 {
+        -i32::from(self.softclip_penalty)
+    }
 }
 
 impl Default for AlignConfig {
@@ -78,6 +95,7 @@ impl Default for AlignConfig {
             full_length_alignment: false,
             softclip: false,
             softclip_overhangs: false,
+            softclip_penalty: DEFAULT_SOFTCLIP_PENALTY,
         }
     }
 }
@@ -413,6 +431,13 @@ enum GapKind {
     /// the same two flanks, holding a score their true score is known to be under
     FlankLeftBelow = 3,
     FlankRightBelow = 4,
+    /// the two flanks again, scored with a soft-clip mode's `mte` in play (see
+    /// [`clip_is_moot`]); kept apart from the clip-free entries, whose keys are
+    /// trimmed targets that a soft-clip score of the same bytes would not match
+    FlankLeftClip = 5,
+    FlankRightClip = 6,
+    FlankLeftClipBelow = 7,
+    FlankRightClipBelow = 8,
 }
 
 /// One cached DP score. `seqs` holds the query bytes followed by the target
@@ -787,15 +812,15 @@ fn ksw2_flank_extend_in_band(
     // consumed, read free to overhang the transcript end):
     //   none      -> mqe              (full read flank must align)
     //   overhangs  -> max(mqe, mte)    (clip only bases past a transcript end)
-    //   full       -> max(mqe, mte, 0) (clip read ends freely; never negative)
+    //   full       -> max(mqe, mte, -pen) (clip read ends for `softclip_penalty`)
     // `--softclip` implies `--softclipOverhangs`. `ez.max` is the fallback when
     // neither extension is valid (e.g. band-clipped), matching the prior guard.
     if cfg.softclip {
         let s = mqe.max(mte);
         if s > KSW_NEG_INF {
-            s.max(0)
+            s.max(cfg.clip_floor())
         } else {
-            max_score.max(0)
+            max_score.max(cfg.clip_floor())
         }
     } else if cfg.softclip_overhangs {
         let s = mqe.max(mte);
@@ -915,6 +940,67 @@ fn flank_shortcut<'a>(
     FlankShortcut::Target(keep_for(room / ge), keep_for(band), wide.min(band))
 }
 
+/// Whether a soft-clip mode scores this flank as the plain (clip-free) flank
+/// score: `max(mqe, mte)` is `mqe` under `--softclipOverhangs`, and
+/// `max(mqe, mte, f)` is `max(mqe, f)` under `--softclip`, where `f` is
+/// [`AlignConfig::clip_floor`].
+///
+/// `mte` consumes the whole reference flank with at most the `q` read bases, so
+/// once the reference is longer than the read flank (by `d >= 1`) the path pays
+/// for a gap: `mte <= ma·q − go − ge·d`. The only `mte` cell without a gap, when
+/// `d = 0`, is the diagonal end that `mqe` already holds. The ungapped diagonal
+/// scores `s0 <= mqe`, so `mte` cannot win once that bound is at most `s0`
+/// (`max(s0, f)` for `--softclip`). With the indel margin a flank away from a
+/// transcript end has `d = 32`, so this holds for every flank the read could
+/// still be accepted with; near an end the reference is cut short and the
+/// soft-clip DP runs.
+///
+/// Every condition holds exactly, so this cannot change a score.
+fn clip_is_moot(qf: &[u8], tf: &[u8], cfg: &AlignConfig, anchor_right: bool) -> bool {
+    let (ma, mp) = (cfg.match_score as i32, cfg.mismatch_pen as i32);
+    let (go, ge) = (cfg.gap_open_pen as i32, cfg.gap_extend_pen as i32);
+    if tf.len() < qf.len() || ma < 0 || mp < -ma || go <= 0 || ge <= 0 {
+        return false;
+    }
+    let q = qf.len() as i32;
+    let d = ((tf.len() - qf.len()) as i32).max(1);
+    let bound = ma * q - go - ge * d;
+    // Cheapest first: when the bound is under any diagonal score (a base scores
+    // at least `-mp`, or ksw2's `-ge` for an ambiguous one), or under the clip
+    // floor, `s0` is not needed.
+    let diag_min = -mp.max(ge) * q;
+    if bound
+        <= if cfg.softclip {
+            cfg.clip_floor().max(diag_min)
+        } else {
+            diag_min
+        }
+    {
+        return true;
+    }
+    let t_diag = if anchor_right {
+        &tf[tf.len() - qf.len()..]
+    } else {
+        &tf[..qf.len()]
+    };
+    let mut s0 = 0i32;
+    for (&a, &b) in qf.iter().zip(t_diag) {
+        let (a, b) = (DNA5_LUT[a as usize], DNA5_LUT[b as usize]);
+        // ksw2 scores ambiguous bases by its own rule, so `s0` would not be a
+        // path score the DP is sure to see.
+        if a == 4 || b == 4 {
+            return false;
+        }
+        s0 += if a == b { ma } else { -mp };
+    }
+    bound
+        <= if cfg.softclip {
+            s0.max(cfg.clip_floor())
+        } else {
+            s0
+        }
+}
+
 /// The flank's score if it reaches `need`, otherwise some score below `need`.
 fn cached_flank_score(
     qf: &[u8],
@@ -926,6 +1012,27 @@ fn cached_flank_score(
     if qf.is_empty() {
         return 0;
     }
+    let clipping = cfg.softclip || cfg.softclip_overhangs;
+    if clipping && clip_is_moot(qf, tf, cfg, anchor_right) {
+        // Away from a transcript end the soft-clip modes reduce to the plain
+        // flank score (`--softclip` floored at the clip floor), which the
+        // shortcuts serve.
+        let plain = AlignConfig {
+            softclip: false,
+            softclip_overhangs: false,
+            ..cfg.clone()
+        };
+        if !cfg.softclip {
+            return cached_flank_score(qf, tf, &plain, anchor_right, need);
+        }
+        // max(mqe, f): only an mqe above the floor `f` matters, and it matters
+        // from `need` up. Below `n1` either both are under `need` (any score
+        // under `need` will do) or `need <= f` and the answer is `f`.
+        let f = cfg.clip_floor();
+        let n1 = need.max(f + 1);
+        let r = cached_flank_score(qf, tf, &plain, anchor_right, n1);
+        return if r >= n1 || need > f { r } else { f };
+    }
     // Most flanks are settled without a DP, and the rest need far less of the
     // reference than they are given.
     let (key, tf, band) = match flank_shortcut(qf, tf, cfg, anchor_right, need) {
@@ -934,10 +1041,11 @@ fn cached_flank_score(
         FlankShortcut::Target(key, t, band) => (key, t, band),
     };
     // The anchor side selects a different DP, so it is part of the key.
-    let (kind, below) = if anchor_right {
-        (GapKind::FlankRightAnchored, GapKind::FlankRightBelow)
-    } else {
-        (GapKind::FlankLeftAnchored, GapKind::FlankLeftBelow)
+    let (kind, below) = match (anchor_right, clipping) {
+        (true, false) => (GapKind::FlankRightAnchored, GapKind::FlankRightBelow),
+        (false, false) => (GapKind::FlankLeftAnchored, GapKind::FlankLeftBelow),
+        (true, true) => (GapKind::FlankRightClip, GapKind::FlankRightClipBelow),
+        (false, true) => (GapKind::FlankLeftClip, GapKind::FlankLeftClipBelow),
     };
     GAP_CACHE.with(|c| {
         {
@@ -1838,6 +1946,106 @@ mod tests {
             settled > 10_000 && trimmed > 10_000 && below > 1_000,
             "{settled} {trimmed} {below}"
         );
+    }
+
+    /// Under both soft-clip modes the cached flank score (which hands flanks
+    /// away from a transcript end to the clip-free shortcuts) must agree with the
+    /// soft-clip DP, exactly from `need` up and below `need` otherwise.
+    #[test]
+    fn soft_clip_flank_score_matches_the_dp() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut moot = 0;
+        for &(ma, mp, go, ge) in &[
+            (2i8, 4i8, 6i8, 2i8),
+            (1, 3, 5, 1),
+            (2, 1, 1, 1),
+            (3, 2, 2, 3),
+        ] {
+            for (sc, oh, pen) in [
+                (true, true, 0),
+                (true, true, DEFAULT_SOFTCLIP_PENALTY),
+                (true, false, 3),
+                (false, true, DEFAULT_SOFTCLIP_PENALTY),
+            ] {
+                let cfg = AlignConfig {
+                    match_score: ma,
+                    mismatch_pen: mp,
+                    gap_open_pen: go,
+                    gap_extend_pen: ge,
+                    softclip: sc,
+                    softclip_overhangs: oh,
+                    softclip_penalty: pen,
+                    ..AlignConfig::default()
+                };
+                let f = -i32::from(pen);
+                // cached scores are keyed by bytes, not by scoring scheme
+                GAP_CACHE.with(|c| c.borrow_mut().table.clear());
+                for _ in 0..20_000 {
+                    let qlen = 1 + rnd(60) as usize;
+                    // Near a transcript end the reference is cut short (even
+                    // below the read flank); elsewhere it carries the margin.
+                    let tlen = match rnd(3) {
+                        0 => rnd(qlen as u64 + 4) as usize,
+                        _ => qlen + rnd(cfg.indel_margin as u64 + 1) as usize,
+                    };
+                    let alphabet: &[u8] = if rnd(4) == 0 { b"ACGTN" } else { b"ACGT" };
+                    let t: Vec<u8> = (0..tlen)
+                        .map(|_| alphabet[rnd(alphabet.len() as u64) as usize])
+                        .collect();
+                    let anchor_right = rnd(2) == 0;
+                    let mut q: Vec<u8> = (0..qlen)
+                        .map(|_| alphabet[rnd(alphabet.len() as u64) as usize])
+                        .collect();
+                    if rnd(3) != 0 {
+                        // mostly the reference, with errors toward the free end
+                        let n = qlen.min(tlen);
+                        for i in 0..n {
+                            let (qi, ti) = if anchor_right {
+                                (qlen - 1 - i, tlen - 1 - i)
+                            } else {
+                                (i, i)
+                            };
+                            if rnd(qlen as u64 + 1) as usize > i / 2 {
+                                q[qi] = t[ti];
+                            }
+                        }
+                    }
+                    moot += usize::from(clip_is_moot(&q, &t, &cfg, anchor_right));
+                    let dp = ksw2_flank_extend(&q, &t, &cfg, anchor_right);
+                    for need in [
+                        NO_FLOOR,
+                        dp - 7,
+                        dp - 1,
+                        dp,
+                        dp + 1,
+                        dp + 3,
+                        -1,
+                        0,
+                        1,
+                        f - 1,
+                        f,
+                        f + 1,
+                    ] {
+                        let got = cached_flank_score(&q, &t, &cfg, anchor_right, need);
+                        if dp >= need {
+                            assert_eq!(got, dp, "need {need} {q:?} {t:?} {anchor_right} {cfg:?}");
+                        } else {
+                            assert!(
+                                got < need,
+                                "need {need} got {got} dp {dp} {q:?} {t:?} {cfg:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(moot > 65_000, "{moot}");
     }
 
     /// Soft-clipping reads more of the DP than the shortcuts can stand in for.
