@@ -57,7 +57,7 @@ pub mod sketch;
 
 pub use align::{
     align_chain, align_chain_clipped_view, align_chain_view, align_in_window, perfect_score,
-    AlignConfig, Alignment,
+    AlignConfig, Alignment, DEFAULT_SOFTCLIP_PENALTY,
 };
 pub use chain::{chain_mems, ChainConfig, MemChain};
 pub use collect::{

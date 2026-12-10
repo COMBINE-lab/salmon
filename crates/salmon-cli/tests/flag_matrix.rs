@@ -157,6 +157,40 @@ fn mode_flag_matrix_end_to_end() {
         String::from_utf8_lossy(&o.stderr)
     );
 
+    // Full-length alignment has no read ends to clip: the clip flags warn, and
+    // the penalty warns without --softclip; an honoured --softclip does not.
+    let o = quant_reads(
+        &[os("--fullLengthAlignment"), os("--softclip")],
+        &dir.path().join("fl_sc"),
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        String::from_utf8_lossy(&o.stderr)
+            .contains("--softclip has no effect with --fullLengthAlignment"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let o = quant_reads(
+        &[os("--softclipPenalty"), os("5")],
+        &dir.path().join("pen_only"),
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stderr)
+            .contains("--softclipPenalty has no effect without --softclip"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let o = quant_reads(
+        &[os("--softclip"), os("--softclipPenalty"), os("5")],
+        &dir.path().join("sc_pen"),
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        !String::from_utf8_lossy(&o.stderr).contains("has no effect"),
+        "an honoured --softclip must not warn: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+
     // RAD-input mode: the removed online knobs warn as inert, and the
     // RAD-shaping flags have nothing to act on either.
     let o = salmon(&[
