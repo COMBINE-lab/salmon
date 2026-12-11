@@ -246,12 +246,12 @@ fn global_da_sweep(c: &Comp, theta: &mut [f64], seed: u64, sweep: u64) {
     let ncl = c.ncls();
     let k = c.k();
     let th: &[f64] = theta;
-    let draws: Vec<Vec<u32>> = (0..ncl.div_ceil(DA_CLASS_BLOCK))
+    let draws: Vec<Vec<u64>> = (0..ncl.div_ceil(DA_CLASS_BLOCK))
         .into_par_iter()
         .map(|bi| {
             let mut rng = block_rng(seed, sweep, 2 * bi as u64 + 1);
             let (c0, c1) = (bi * DA_CLASS_BLOCK, ((bi + 1) * DA_CLASS_BLOCK).min(ncl));
-            let mut out: Vec<u32> = Vec::with_capacity(c.starts[c1] - c.starts[c0]);
+            let mut out: Vec<u64> = Vec::with_capacity(c.starts[c1] - c.starts[c0]);
             let mut probs: Vec<f64> = Vec::new();
             let mut dr: Vec<u64> = Vec::new();
             for ci in c0..c1 {
@@ -261,9 +261,8 @@ fn global_da_sweep(c: &Comp, theta: &mut [f64], seed: u64, sweep: u64) {
                     probs.push(th[c.labels[j] as usize] * c.aw[j]);
                 }
                 multinomial_into(c.n[ci] as u64, &probs, &mut rng, &mut dr);
-                // class counts are u64 but a single class never holds 2^32
-                // fragments; the allocation is summed in f64 below
-                out.extend(dr.iter().map(|&x| x as u32));
+                // Packed counts and multinomial allocations are u64.
+                out.extend_from_slice(&dr);
             }
             out
         })
@@ -487,4 +486,26 @@ pub(crate) fn run_component(
         stats.leapfrog_steps += st.leapfrogs;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_refresh_keeps_allocations_above_u32_max() {
+        // The only nonzero weight gets all 2^32 + 7 assignments. A
+        // narrowing cast would draw Gamma(7.5, 1) instead of Gamma(2^32 + 7.5, 1).
+        let n = (1_u64 << 32) as f64 + 7.0;
+        let c = Comp {
+            shape: vec![0.5; 2],
+            starts: vec![0, 2],
+            labels: vec![0, 1],
+            aw: vec![1.0, 0.0],
+            n: vec![n],
+        };
+        let mut theta = [1.0, 1.0];
+        global_da_sweep(&c, &mut theta, 7, 4);
+        assert!((theta[0] - n).abs() < 10.0 * n.sqrt(), "{theta:?}");
+    }
 }

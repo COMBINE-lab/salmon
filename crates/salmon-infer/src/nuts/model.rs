@@ -515,7 +515,7 @@ pub(crate) struct Block {
     /// prior plus unique fragments of the block's transcripts
     pub shape: Vec<f64>,
     /// block-local CSR over the classes touching the block (sorted by count)
-    pub starts: Vec<u32>,
+    pub starts: Vec<usize>,
     pub labels: Vec<u32>,
     pub aw: Vec<f64>,
     pub n: Vec<f64>,
@@ -534,7 +534,7 @@ impl Block {
     }
     #[inline]
     pub fn span(&self, ci: usize) -> (usize, usize) {
-        (self.starts[ci] as usize, self.starts[ci + 1] as usize)
+        (self.starts[ci], self.starts[ci + 1])
     }
 }
 
@@ -575,7 +575,7 @@ pub(crate) fn build_blocks(c: &Comp, part: &[Vec<u32>]) -> Vec<Block> {
             let mut labels = Vec::new();
             let mut aw = Vec::new();
             let mut n = Vec::with_capacity(cls.len());
-            starts.push(0u32);
+            starts.push(0usize);
             for &ci in &cls {
                 let (s, e) = c.span(ci as usize);
                 for j in s..e {
@@ -585,7 +585,7 @@ pub(crate) fn build_blocks(c: &Comp, part: &[Vec<u32>]) -> Vec<Block> {
                         aw.push(c.aw[j]);
                     }
                 }
-                starts.push(labels.len() as u32);
+                starts.push(labels.len());
                 n.push(c.n[ci as usize]);
             }
             Block {
