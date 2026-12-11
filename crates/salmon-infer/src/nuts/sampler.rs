@@ -246,36 +246,41 @@ fn global_da_sweep(c: &Comp, theta: &mut [f64], seed: u64, sweep: u64) {
     let ncl = c.ncls();
     let k = c.k();
     let th: &[f64] = theta;
-    let draws: Vec<Vec<u64>> = (0..ncl.div_ceil(DA_CLASS_BLOCK))
-        .into_par_iter()
-        .map(|bi| {
-            let mut rng = block_rng(seed, sweep, 2 * bi as u64 + 1);
-            let (c0, c1) = (bi * DA_CLASS_BLOCK, ((bi + 1) * DA_CLASS_BLOCK).min(ncl));
-            let mut out: Vec<u64> = Vec::with_capacity(c.starts[c1] - c.starts[c0]);
-            let mut probs: Vec<f64> = Vec::new();
-            let mut dr: Vec<u64> = Vec::new();
-            for ci in c0..c1 {
-                let (s, e) = c.span(ci);
-                probs.clear();
-                for j in s..e {
-                    probs.push(th[c.labels[j] as usize] * c.aw[j]);
-                }
-                multinomial_into(c.n[ci] as u64, &probs, &mut rng, &mut dr);
-                // Packed counts and multinomial allocations are u64.
-                out.extend_from_slice(&dr);
-            }
-            out
-        })
-        .collect();
+    // Keep the stream for each block and the global fold order fixed.
+    // Limit peak scratch to a few blocks per worker even for giant components.
     let mut alloc = vec![0.0; k];
     let mut j = 0usize;
-    for blk in &draws {
-        for &x in blk {
-            alloc[c.labels[j] as usize] += x as f64;
-            j += 1;
+    let blocks = ncl.div_ceil(DA_CLASS_BLOCK);
+    let window = 4 * rayon::current_num_threads();
+    for first in (0..blocks).step_by(window) {
+        let draws: Vec<Vec<u64>> = (first..(first + window).min(blocks))
+            .into_par_iter()
+            .map(|bi| {
+                let mut rng = block_rng(seed, sweep, 2 * bi as u64 + 1);
+                let (c0, c1) = (bi * DA_CLASS_BLOCK, ((bi + 1) * DA_CLASS_BLOCK).min(ncl));
+                let mut out: Vec<u64> = Vec::with_capacity(c.starts[c1] - c.starts[c0]);
+                let mut probs: Vec<f64> = Vec::new();
+                let mut dr: Vec<u64> = Vec::new();
+                for ci in c0..c1 {
+                    let (s, e) = c.span(ci);
+                    probs.clear();
+                    for j in s..e {
+                        probs.push(th[c.labels[j] as usize] * c.aw[j]);
+                    }
+                    multinomial_into(c.n[ci] as u64, &probs, &mut rng, &mut dr);
+                    // Packed counts and multinomial allocations are u64.
+                    out.extend_from_slice(&dr);
+                }
+                out
+            })
+            .collect();
+        for blk in draws {
+            for x in blk {
+                alloc[c.labels[j] as usize] += x as f64;
+                j += 1;
+            }
         }
     }
-    drop(draws);
     let al: &[f64] = &alloc;
     theta
         .par_chunks_mut(DA_TXP_BLOCK)
@@ -507,5 +512,34 @@ mod tests {
         let mut theta = [1.0, 1.0];
         global_da_sweep(&c, &mut theta, 7, 4);
         assert!((theta[0] - n).abs() < 10.0 * n.sqrt(), "{theta:?}");
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn allocation_order_is_independent_of_window_size() {
+        let n = DA_CLASS_BLOCK * 9 + 1;
+        let c = Comp {
+            shape: vec![0.5, 0.5],
+            starts: (0..=n).map(|x| 2 * x).collect(),
+            labels: [0, 1].repeat(n),
+            aw: [1.0, 0.5].repeat(n),
+            n: vec![3.0; n],
+        };
+        let at = |threads| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    let mut theta = [1.0, 1.0];
+                    global_da_sweep(&c, &mut theta, 7, 4);
+                    theta
+                })
+        };
+        assert_eq!(at(1), at(4));
     }
 }
