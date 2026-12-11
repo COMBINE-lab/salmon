@@ -178,6 +178,7 @@ fishpond read.
 | `chain_lengths` | int array | the samples of each chain, in the order they appear in `bootstraps.gz`. NUTS draws one chain. Gibbs draws 1, 2, 4 or 8 (from 50, 100 and 200 samples), each restarted from the point estimate, so mixing diagnostics must treat them as separate chains |
 | `prior_unit` | string | `transcript` or `nucleotide`: whether the base prior is per transcript or scaled by effective length (`--perNucleotidePrior`) |
 | `min_transcript_prior` | float | the smallest per-transcript prior the configuration gives (NUTS requires at least 0.5) |
+| `dropped_classes`, `dropped_fragments` | int | equivalence classes left out of the samples because no transcript of theirs had usable weight, and the fragments in them; written only when nonzero |
 | `nuts` | object | NUTS only: what the sampler did over the recorded sweeps (below) |
 
 `nuts` holds `warmup_sweeps` (step-size adaptation sweeps before the first

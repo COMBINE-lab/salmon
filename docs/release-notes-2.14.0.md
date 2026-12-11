@@ -1,23 +1,22 @@
 # salmon 2.14.0
 
-> Draft. Covers the option/driver refactor and the fixes that came out of its
-> review. Sections for other 2.14.0 work are added as it lands.
+> Draft for the combined 2.14.0 release. Use a fresh output directory for each run.
 
-A robustness release:
-- **A rerun no longer deletes files it does not own.** An earlier kept RAD, files that merely share its name prefix, and an input given under an output table's name all survive.
-- **A failed run publishes less.** `meta_info.json` is written last, tables and JSON go through a temporary name, and a run that cannot record its command writes nothing.
+- **Posterior sampling** gains an opt-in NUTS engine. Gibbs remains the default.
+- **Reruns** use private staging for automatic RAD files and exclusive temporary files for tables and JSON.
+- **Failed runs** can leave partial results. Check the process exit status before consuming any files.
 - **`-a` with single-end alignments now honours `--fldMean`/`--fldSD`**, as reads mode does, and a saved RAD replays to the same result.
 - **`-a --errorModel` without `-t` is an error.** It used to warn and quantify without the error model.
 - **Fixes** to mapping-only metadata, the sketch-mode summary log, and the RAD fragment-length encoding.
-- **Library crates:** one options struct and one output writer for every input mode (breaking).
+- **Library crates** share inference options and an output writer across input modes. See the breaking changes below.
 
-**What changes in results.** Runs with default options do not change. Runs with these options do:
+### Changes visible in existing workflows
 - **`-a` (transcriptome or genome BAM), single-end, with `--fldMean` or `--fldSD`:** `quant.sf` changes; see [Single-end alignments and the fragment-length prior](#single-end-alignments-and-the-fragment-length-prior).
 - **`--rad` on a single-end RAD written by 2.14.0, with `--fldMean`/`--fldSD` but without `--fldPolicy prior`:** the flags no longer change the result; the RAD's own record of its prior decides.
 - **`--skipQuant` (reads):** `meta_info.json` has the same keys and values in a different order.
 - **`--sketch`:** `logs/salmon_quant.log` says `pseudo` where it said `mapping`.
 
-No index rebuild is needed. RAD files written by 2.14.0 are read by earlier 2.x versions, with the one caveat described below.
+No index rebuild is needed. See the replay caveat below before mixing versions.
 
 ## Changes to results
 
@@ -29,7 +28,7 @@ Alignment input (`-a`, with or without `--annotation`) never passed on the fact 
 
 On the chr22 test set (113,500 single-end alignments, `--fldMean 180 --fldSD 40`), 1,893 of 4,033 transcripts change TPM and none change effective length: only the weights of placements near transcript ends move.
 
-To get the earlier behaviour, omit `--fldMean`/`--fldSD`; the default prior is still widened.
+Omitting these options restores the widened default. This also changes the mean or SD if you supplied different values. Use the original binary and arguments to reproduce a previous alignment run.
 
 ### Replaying a single-end RAD
 
@@ -37,7 +36,7 @@ Whether a single-end run's prior was supplied or default is now recorded in the 
 
 `--fldPolicy prior` still replaces the baked distribution with the command line's. A RAD without the tag (written before 2.14.0) is handled as before.
 
-An older salmon reads a 2.14.0 single-end RAD without complaint but ignores the tag, so for a RAD baked from a supplied prior it gives the pre-2.14.0 numbers unless the flags are repeated.
+The previous reader tested here opens the new file and ignores this tag. Replaying a supplied prior with that reader can silently change abundances if you omit the flags.
 
 ## Behaviour changes
 
@@ -49,17 +48,11 @@ In 2.13.0 and earlier, running salmon into a directory that already held results
 - `--rad <out>/quant.sf` (or any input, `--writeRad`, `--writeMappings` or `--writeBam` path equal to `<out>/quant.sf` or `<out>/quant.genes.sf`, directly or through a symlink) had the file unlinked before it was read;
 - a file named `quant.sf.tmp` was overwritten.
 
-Now:
-- salmon writes its automatic RAD in a separate `intermediate_rad.staging-*` directory and renames it into place only when the run keeps it, so a failed mapping pass leaves a previously kept RAD alone. A later failure can occur after publication.
-- a named input or side-output path is rejected before anything is created or removed when it collides with an output table, a JSON record, another side output of the same run, the RAD the run will keep in the output directory, or `bias_models.txt` under `--dumpBiasModels`, or when it lies inside an output subdirectory salmon fills itself (`aux_info`, `logs`, `libParams`). Use a fresh output directory. Any symbolic link used for an output subdirectory must already resolve. Use readable inputs and avoid using an output filename as a directory link. A RAD kept at the top of the output directory by an earlier run is still a valid `--rad` input when the new run does not write one there;
-- every file salmon names itself is written under a temporary name and renamed into place. Nothing is opened in place, so a symbolic or hard link left at an output name is replaced by a regular file and the file it pointed to is not touched;
-- temporaries and the staged RAD, SAM and BAM files are created exclusively (`<file>.tmp.<pid>`, `<file>.partial`, with a numbered suffix when the name is taken) and never overwrite an existing file. Check ownership and wait for the writer to stop before removing a leftover staging file.
-- `--writeMappings` and `--writeBam` still write directly through an existing symbolic link, FIFO or device. A link that dangles, or (on Unix) points to a file with more than one hard link, is rejected;
-- in reads mode the same check covers the index files, the links a named path passes through, and the staging names of `--writeRad` and `--writeMappings`/`--writeBam` against each other's destinations;
-- On Unix, replacements for existing regular logs and auxiliary files use at most the old file’s read and write bits, starting with the temporary file. Salmon removes both abundance tables before a rerun. New tables and staged RAD, SAM and BAM files use the usual creation permissions. For private results, use a private directory and a restrictive umask.
-- `salmon quantmerge` refuses an output that is one of its inputs, compared by file identity on Unix (so through hard links too) after the output's parent directory exists. The merged table is still written directly, so a failed write can leave it incomplete.
+The CLI stages an automatic RAD under `intermediate_rad.staging-*`. A failed mapping pass or a successful run that discards its automatic RAD leaves the earlier kept RAD alone. A run that keeps the RAD can replace it once mapping succeeds, even if a later step fails. Explicitly named outputs may also be replaced.
 
-Within the output writer, `cmd_info.json` is written first and `aux_info/meta_info.json` last, both through a temporary name. A run whose supporting outputs fail (replicates, bias dumps, the command record) therefore leaves no new `meta_info.json`. Two limits remain:
+Before any work, the CLI checks every named input and side-output path against the two output tables and the command, library-format and metadata JSON files, and rejects any path inside the output subdirectories salmon fills itself (`aux_info`, `logs`, `libParams`). The check resolves symlinks and parent directories that do not exist yet, and assumes stable paths and a single writer. Other files at the top of the output directory are not checked: a RAD kept there by an earlier run is a valid input. Tables and JSON use exclusive per-process temporaries with a counter on collision. Interrupted runs may leave these files or the staging directory behind.
+
+Within the output writer, `cmd_info.json` is written first and `aux_info/meta_info.json` last, both through a temporary name. A run whose supporting outputs fail (replicates, bias dumps, the command record) therefore leaves no new `meta_info.json`. An older metadata file can still exist, and failure to write the command record can leave a finalized RAD. Also keep these limits in mind.
 - gene-level aggregation (`-g`) runs after the writer, so its failure leaves a complete transcript-level result and a nonzero exit;
 - files from an earlier run with more outputs (replicates, eq-class dumps) are not removed by a later run that requests fewer. Use a fresh output directory per run.
 
@@ -74,11 +67,14 @@ The error model is trained on the reference sequences. `salmon quant -a aln.bam 
 - A reads-mode `--skipQuant` run's `meta_info.json` lists `range_factorization_bins` in the same position as every other run's. `num_valid_targets` and `num_decoy_targets` there are now counted from the rows actually written.
 - The summary log of a `--sketch` run reports `pseudo`, matching `meta_info.json`.
 
-### Replicate metadata and checks
+### Posterior samples and bootstrap replicates
 
-- `meta_info.json` records `replicate_seed` for runs that draw bootstrap replicates or Gibbs samples, and `posterior_sampler.chain_lengths` and `posterior_sampler.prior_unit` for Gibbs samples. Gibbs draws up to 8 chains, written one after another; `chain_lengths` says where each starts.
-- The posterior samples are checked before they are written: every value must be finite and non-negative, and each sample must sum to the fragments quantified. A run that fails the check exits with an error instead of writing the samples.
-- An equivalence class that holds fragments but gives every one of its transcripts a weight of zero is left out of the samples, with a warning, as it is left out of the point estimate. The Gibbs sampler used to split such a class evenly among its transcripts. No such class occurs in the test data sets.
+`--numGibbsSamples N` requests posterior draws from either engine. `--posteriorSampler gibbs` is the default and records a draw every 16 rounds. `--posteriorSampler nuts` opts into the blocked No-U-Turn sampler and records a draw every sweep by default. Use `--thinningFactor` to override either interval. Check chain diagnostics before drawing conclusions from short runs.
+
+- `--gibbsPrior F` sets a positive, finite prior in pseudo-fragments per transcript for the draws. The point estimate uses the original optimizer settings. Without this option the sampler still derives its prior from the optimizer. NUTS requires a base prior of at least 0.5. The CLI rejects an explicit prior at or above 2^53 even without samples. It also checks the scaled prior on active transcripts when drawing samples.
+- `--seed N` selects the random streams for bootstraps and posterior samples. Zero retains the fixed seeds. Runs that draw replicates record `replicate_seed` in `aux_info/meta_info.json`.
+- Posterior runs also record `posterior_sampler` with the engine, thinning, prior unit and ordered `chain_lengths`. Gibbs concatenates up to eight chains. Split the rows at the cumulative lengths for diagnostics. NUTS writes one chain and reports additional transition diagnostics.
+- Each posterior draw must contain finite, nonnegative values and conserve the retained fragment total within tolerance. A class that holds fragments, lists more than one transcript and has a raw weight sum at or below `f64::MIN_POSITIVE` is excluded from the draws with a warning, and `posterior_sampler` then records `dropped_classes` and `dropped_fragments`. The point estimator skips such a class too when its weights are zero; for weights that are positive but subnormal the two can differ. A single-transcript class is kept whatever its weight, as in the point estimate. A failed validation stops publication of the new draws.
 
 ### RAD fragment lengths
 
@@ -88,40 +84,36 @@ A paired placement with a fragment length of 65,535 or more was stored as 65,535
 
 The `salmon-*` crates are versioned with salmon, so these changes ship in 2.14.0 of each crate.
 
-**Breaking:**
+### Breaking changes
+
 - **`salmon_quant::QuantOptions` and `salmon_align::AlignQuantOptions` are gone.** Everything that describes inference and output (optimizer, priors, bias, replicates, FLD policy, dumps) is `salmon_align::InferenceOptions`, the same value for every input mode. What describes the input is separate: `salmon_quant::MapOptions` (reads), `salmon_align::BamInput`, `salmon_align::GenomeProjectOptions`, and `salmon_align::QuantRun` with a `RunInput` for the quantification pass.
 - **`map_to_rad` writes no metadata.** A caller that stops after mapping calls `salmon_quant::write_mapping_outputs` itself.
 - **New signatures:** `map_to_rad(&MapOptions, &InferenceOptions, rad_path)`, `write_alignment_rad(&BamInput, &InferenceOptions, rad_path, codec)`, `project_genome_bam_to_rad(&GenomeProjectOptions, &InferenceOptions, rad_path)`, `quantify_rad(&InferenceOptions, &QuantRun, rad_path)`.
 - **`salmon_align::FragmentSource` and `AlignQuantResult::source` are removed.** Every result comes from a RAD; whether the fragments were alignments is in `AlignQuantResult::provenance.mapping_type`.
 - **`MetaInfo::range_factorization_bins` is a `u32`**, not an `Option`.
+- `InferenceOptions::thinning_factor` is now `Option<u32>`. Use `None` for the engine default and `thinning()` for the resolved value. The options also include `posterior_sampler`, `gibbs_prior` and `seed`.
+- Update struct literals for `AlignQuantResult::posterior_report` and the optional `MetaInfo` fields `replicate_seed` and `posterior_sampler`. Use `salmon_infer::try_posterior_sample` for checked library dispatch.
 
-Reads to abundances, before and after:
+### Migrating paired reads with GC bias
+
+Replace the two copies of the inference settings with one `InferenceOptions`. This example assumes a fresh output directory, `PathBuf` arguments and an enclosing function that can propagate errors. Sequence and GC bias need the reference bases from the same index. The caller owns the RAD lifecycle.
 
 ```rust
-// 2.13
-let mut opts = QuantOptions::new(index_dir, out_dir.clone());
-opts.mates1 = vec![r1];
-opts.mates2 = vec![r2];
-opts.gc_bias = true;
-let mapped = salmon_quant::map_to_rad(&opts, &rad)?;
-// ...then a second struct, with every shared setting copied across by hand:
-let mut aopts = AlignQuantOptions::new(rad.clone(), out_dir);
-aopts.gc_bias = opts.gc_bias;
-let res = salmon_align::quantify_rad(&aopts, &rad)?;
+use salmon_align::{FldPolicy, InferenceOptions, QuantRun, RunInput};
+use salmon_quant::MapOptions;
 
-// 2.14
 let mut map = MapOptions::new(index_dir, out_dir.clone());
 map.mates1 = vec![r1];
 map.mates2 = vec![r2];
+map.num_threads = 2;
 let mut inf = InferenceOptions::new("A");
 inf.gc_bias = true;
-let mapped = salmon_quant::map_to_rad(&map, &inf, &rad)?;
-// Stopping here? Write the mapping-only metadata yourself:
-// salmon_quant::write_mapping_outputs(&map, &inf, &mapped)?;
+inf.discard_orphans = false;
+inf.fld_policy = FldPolicy::Baked;
+let _mapped = salmon_quant::map_to_rad(&map, &inf, &rad)?;
 let mut run = QuantRun::new(RunInput::Reads(map.invocation()), out_dir);
-// Sequence and GC bias read the reference bases; hand over the index's.
 run.ref_seqs = Some(salmon_index::load_ref_seqs(&map.index_dir)?);
-let res = salmon_align::quantify_rad(&inf, &run, &rad)?; // writes the output directory
+let _res = salmon_align::quantify_rad(&inf, &run, &rad)?;
 ```
 
-The `salmon` binary additionally adjusts `InferenceOptions` per input mode (for example, reads and alignment input always use the fragment-length distribution their own pass measured); see `tailor_to_input` in `salmon-cli`.
+For a mapping-only run, stop after `map_to_rad` and call `salmon_quant::write_mapping_outputs(&map, &inf, &_mapped)?`. See `tailor_to_input` in `salmon-cli` for the mode-specific settings.
