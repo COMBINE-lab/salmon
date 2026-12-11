@@ -487,6 +487,99 @@ pub struct SamplerReport {
     pub nuts: Option<crate::nuts::NutsStats>,
 }
 
+/// Checked entry point for the CLI and callers with external packed inputs.
+/// The low-level kernels assume valid dimensions and sampler-ready raw weights.
+/// Reject positive-count classes without usable mass: the two kernels use
+/// different fallbacks for them. No RNG is consumed during validation.
+pub fn try_posterior_sample(
+    p: &PackedEqClasses,
+    eff_lens: &[f64],
+    init_alphas: &[f64],
+    opts: &GibbsOptions,
+    seed: u64,
+) -> Result<(Vec<Vec<f64>>, SamplerReport), String> {
+    opts.check_sampler_prior().map_err(|e| e.to_string())?;
+    if opts.thinning == 0 || !opts.prior.is_finite() || opts.prior <= 0.0 {
+        return Err("sampling requires positive thinning and a finite positive prior".into());
+    }
+    if eff_lens.len() != p.num_txps
+        || init_alphas.len() != p.num_txps
+        || p.num_txps > u32::MAX as usize
+        || p.counts.len() > u32::MAX as usize
+        || p.weights.len() != p.labels.len()
+        || p.starts.len() != p.counts.len() + 1
+        || p.starts.first() != Some(&0)
+        || p.starts.last().copied() != Some(p.labels.len() as u64)
+    {
+        return Err("invalid posterior input dimensions or missing raw class weights".into());
+    }
+    let mut total = 0u64;
+    let mut active = vec![false; p.num_txps];
+    for (ci, span) in p.starts.windows(2).enumerate() {
+        if span[0] > span[1] || span[1] > p.labels.len() as u64 {
+            return Err(format!("invalid offsets for class {ci}"));
+        }
+        let mut sum = 0.0;
+        for j in span[0] as usize..span[1] as usize {
+            let t = p.labels[j] as usize;
+            let w = p.weights[j];
+            if t >= p.num_txps || !w.is_finite() || w < 0.0 {
+                return Err(format!(
+                    "invalid transcript {t} or weight {w} in class {ci}"
+                ));
+            }
+            active[t] = true;
+            sum += w;
+        }
+        if !sum.is_finite() || (p.counts[ci] > 0 && sum <= MIN_EQ_CLASS_WEIGHT) {
+            return Err(format!("class {ci} has unusable total raw weight {sum}"));
+        }
+        total = total
+            .checked_add(p.counts[ci])
+            .ok_or("posterior count overflow")?;
+    }
+    if total != p.total_count {
+        return Err("posterior count total disagrees with the classes".into());
+    }
+    for (t, &len) in eff_lens.iter().enumerate() {
+        if !len.is_finite() || len < 0.0 || !init_alphas[t].is_finite() || init_alphas[t] < 0.0 {
+            return Err(format!(
+                "invalid effective length or starting mass for transcript {t}"
+            ));
+        }
+        if active[t] {
+            let a = if opts.per_transcript_prior {
+                opts.prior
+            } else {
+                opts.prior * len.max(1.0)
+            };
+            // At this magnitude a unit count increment can disappear in f64.
+            if !a.is_finite() || a >= (1u64 << 53) as f64 {
+                return Err(format!("posterior prior too large for transcript {t}: {a}"));
+            }
+        }
+    }
+    let (samples, report) = posterior_sample(p, eff_lens, init_alphas, opts, seed);
+    let target = total as f64;
+    for (i, row) in samples.iter().enumerate() {
+        let mut mass = 0.0;
+        for (t, &x) in row.iter().enumerate() {
+            if !x.is_finite() || x < 0.0 {
+                return Err(format!(
+                    "invalid posterior draw {i} for transcript {t}: {x}"
+                ));
+            }
+            mass += x;
+        }
+        if (mass - target).abs() > 1e-8 * target.max(1.0) {
+            return Err(format!(
+                "posterior draw {i} has total {mass}, expected {target}"
+            ));
+        }
+    }
+    Ok((samples, report))
+}
+
 /// Draw `opts.num_samples` posterior samples with `opts.sampler`: the Gibbs
 /// sampler ([`gibbs_sample`], from `init_alphas`) or the NUTS engine
 /// ([`crate::nuts::nuts_sample`], which starts from its own mode search).

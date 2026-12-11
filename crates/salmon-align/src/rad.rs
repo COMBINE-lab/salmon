@@ -2612,20 +2612,18 @@ pub fn quantify_rad(
             replicate_seed(0x5A13_0000, opts.seed),
         )
     } else if opts.num_gibbs_samples > 0 {
+        // The checked dispatch: an engine/prior pairing the sampler cannot
+        // draw from, or samples that are not finite or do not conserve the
+        // fragment count, are an error here for every driver.
         let gopts = opts.gibbs_options();
-        // The CLI rejects an unsupported engine/prior pairing before any work
-        // starts; a library caller that skipped that gets the same message
-        // here rather than the sampler's internal assertion.
-        if let Err(e) = gopts.check_sampler_prior() {
-            anyhow::bail!("{e}");
-        }
-        let (samples, report) = salmon_infer::posterior_sample(
+        let (samples, report) = salmon_infer::try_posterior_sample(
             &packed,
             &eff_lengths,
             &counts,
             &gopts,
             replicate_seed(0x6217_0000, opts.seed),
-        );
+        )
+        .map_err(anyhow::Error::msg)?;
         log_sampler_report(&report);
         posterior_report = Some(report);
         samples

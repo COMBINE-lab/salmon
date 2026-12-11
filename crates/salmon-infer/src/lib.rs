@@ -43,8 +43,8 @@ pub use components::ComponentSummary;
 pub use nuts::{nuts_sample, NutsStats, NUTS_MIN_PRIOR};
 pub use packed::{PackedEqClasses, PosteriorMethod};
 pub use uncertainty::{
-    ambiguity_counts, bootstrap, gibbs_sample, posterior_sample, GibbsOptions, GibbsPriorSource,
-    PosteriorSampler, SamplerPriorError, SamplerReport,
+    ambiguity_counts, bootstrap, gibbs_sample, posterior_sample, try_posterior_sample,
+    GibbsOptions, GibbsPriorSource, PosteriorSampler, SamplerPriorError, SamplerReport,
 };
 
 /// EM/VBEM acceleration scheme applied on top of the fixed-point map.

@@ -690,3 +690,30 @@ fn exact_long_runs_each_kernel() {
         }
     }
 }
+
+#[test]
+fn checked_dispatch_rejects_unusable_classes_and_prior_overflow() {
+    let _guard = lock();
+    for sampler in [PosteriorSampler::Nuts, PosteriorSampler::Gibbs] {
+        let opts = GibbsOptions::for_em(&EmOptions::default(), 2, 1)
+            .with_prior(Some(1.0))
+            .with_sampler(sampler);
+        let mut p = packed(&[(vec![0, 1], vec![0.5, 0.5], 100)], 2);
+        let run = |p: &PackedEqClasses, o: &GibbsOptions| {
+            crate::try_posterior_sample(p, &[100.0; 2], &[50.0; 2], o, 7)
+        };
+        assert_eq!(
+            run(&p, &opts).unwrap(),
+            crate::posterior_sample(&p, &[100.0; 2], &[50.0; 2], &opts, 7)
+        );
+        assert!(run(&p, &opts.clone().with_prior(Some(1e308)))
+            .unwrap_err()
+            .contains("transcript 0"));
+        p.weights.fill(0.0);
+        assert!(run(&p, &opts).unwrap_err().contains("class 0"));
+        p.weights[0] = f64::NAN;
+        assert!(run(&p, &opts).unwrap_err().contains("class 0"));
+        p.starts[1] += 1;
+        assert!(run(&p, &opts).is_err());
+    }
+}

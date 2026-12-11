@@ -374,3 +374,33 @@ fn nuts_runs_in_reads_mode() {
     assert_eq!(m["num_bootstraps"], 5);
     assert_eq!(replicate_values(&out).len(), 5 * 2);
 }
+
+#[test]
+fn unrepresentable_posterior_prior_is_rejected_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let sam = contested_sam(dir.path());
+    for engine in ["gibbs", "nuts"] {
+        let out = dir.path().join(engine);
+        let o = quant(&[
+            os("-a"),
+            sam.as_os_str(),
+            os("-p"),
+            os("1"),
+            os("-o"),
+            out.as_os_str(),
+            os("--posteriorSampler"),
+            os(engine),
+            os("--numGibbsSamples"),
+            os("2"),
+            os("--gibbsPrior"),
+            os("1e308"),
+        ]);
+        assert!(!o.status.success());
+        assert!(
+            stderr(&o).contains("posterior prior too large"),
+            "{}",
+            stderr(&o)
+        );
+        assert!(!out.join("aux_info/bootstrap/bootstraps.gz").exists());
+    }
+}
