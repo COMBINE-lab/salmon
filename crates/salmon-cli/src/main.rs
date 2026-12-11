@@ -1460,13 +1460,6 @@ fn tailor_to_input(inf: &mut InferenceOptions, mode: InputMode) {
         InputMode::Alignments => {
             // As in reads mode: the distribution is the one this run observes.
             inf.fld_policy = FldPolicy::Baked;
-            // Historical, kept so that output does not change: alignment mode
-            // has never told the quantifier that `--fldMean`/`--fldSD` were
-            // supplied, so a single-end BAM's prior is widened for the
-            // single-end length term as if it were salmon's default guess.
-            // Reads mode and `--rad` use a supplied prior as given. Deleting
-            // this line makes `-a` agree with them.
-            inf.explicit_fld_args = ExplicitFldArgs::default();
         }
         InputMode::Rad => {}
     }
@@ -3082,7 +3075,9 @@ mod tests {
         tailor_to_input(&mut aln, InputMode::Alignments);
         assert!(aln.discard_orphans);
         assert_eq!(aln.fld_policy, FldPolicy::Baked);
-        assert!(!aln.explicit_fld_args.any());
+        assert!(aln.explicit_fld_args.mean);
+        assert!(!aln.explicit_fld_args.sd);
+        assert!(!aln.explicit_fld_args.max);
 
         for m in [&rad, &reads, &aln] {
             assert!(m.gc_bias);
