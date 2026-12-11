@@ -1,184 +1,49 @@
-//! Output writers: `quant.sf`, `cmd_info.json`, `lib_format_counts.json`,
-//! `aux_info/meta_info.json`, `libParams/flenDist.txt`, and `logs/salmon_quant.log`.
-//! Functional parity with salmon's column/field layout, including the binary
-//! aux dumps (`aux_info/fld.gz` and the observed/expected bias models) and the
-//! index seq/name hash fields in `meta_info.json`.
+//! The mapping pass's own output set: what a reads run that stops after
+//! mapping (`--skipQuant`) leaves in its output directory.
 //!
-//! # What a salmon output directory contains
-//!
-//! * `quant.sf` — the result: one row per transcript with its length, effective
-//!   length, TPM and estimated fragment count. This is what downstream analysis
-//!   reads.
-//! * `cmd_info.json` — exactly how the run was invoked, so a result can be
-//!   reproduced.
-//! * `aux_info/meta_info.json` — how the run went: mapping rate, fragment-length
-//!   statistics, index hashes, timing, diagnostics. Tools like tximport and
-//!   MultiQC key off this.
-//! * `aux_info/bootstrap/` — posterior samples, when requested.
-//! * `libParams/`, `logs/`, and the binary bias dumps — diagnostics.
-//!
-//! The exact filenames, column order and JSON field names are part of salmon's
-//! contract with a large ecosystem of downstream tools, so they are matched
-//! deliberately rather than chosen.
+//! A run that goes on to quantify writes nothing here — the quantification
+//! pass reports the whole run, once, at the end (see
+//! [`salmon_align::output`]). Only when the mapping pass is the run's last
+//! pass does its [`MapResult`] become the run's metadata, and then it goes
+//! through the same writer and the same `meta_info.json` / `cmd_info.json`
+//! schemas as every other run: this module only says what a pass that
+//! estimated nothing has to report.
 
-use std::io::Write;
-use std::path::Path;
+use anyhow::Result;
 
-use anyhow::{Context, Result};
-use serde::Serialize;
+use salmon_align::output::{
+    eq_class_properties, percent_mapped, write_output_set, CmdInfo, LogKind, LogSummary, MetaInfo,
+    OutputSet, SALMON_VERSION,
+};
+use salmon_align::RunInput;
 
 use crate::{InferenceOptions, MapOptions, MapResult};
 
-/// This build's version, read from Cargo.toml at compile time and recorded in
-/// every output file for provenance.
-pub(crate) const SALMON_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Write the standard salmon output set into `opts.output_dir`.
-pub fn write_outputs(opts: &MapOptions, inf: &InferenceOptions, res: &MapResult) -> Result<()> {
-    let dir = &opts.output_dir;
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    std::fs::create_dir_all(dir.join("aux_info")).context("creating aux_info")?;
-
-    // The mapping pass estimates no abundances, so (like salmon's
-    // `--skipQuant`) it writes no quant.sf; the requant pass writes it, and
-    // overwrites the metadata below, when the run continues.
-    write_cmd_info(&dir.join("cmd_info.json"), opts, inf)?;
-    // The library-format warnings are structured diagnostics: written into
-    // `meta_info.json`'s `diagnostics` alongside the run's own, so a pipeline
-    // that only keeps the output directory sees them (#1140).
-    let lib_diags = write_lib_counts(&dir.join("lib_format_counts.json"), opts, res)?;
-    write_meta_info(
-        &dir.join("aux_info").join("meta_info.json"),
-        opts,
-        inf,
-        res,
-        &lib_diags,
-    )?;
-    write_ambig_info(&dir.join("aux_info").join("ambig_info.tsv"), res)?;
-    std::fs::create_dir_all(dir.join("libParams")).context("creating libParams")?;
-    salmon_model::dumps::write_flen_dist(
-        &dir.join("libParams").join("flenDist.txt"),
-        &res.frag_len_dist,
-    )
-    .context("writing flenDist.txt")?;
-    write_quant_log(&dir.join("logs").join("salmon_quant.log"), opts, res)?;
-    salmon_model::dumps::write_fld_dump(&dir.join("aux_info").join("fld.gz"), &res.frag_len_dist)
-        .context("writing fld.gz")?;
-    salmon_model::dumps::write_aux_bias_dumps(
-        &dir.join("aux_info"),
-        &salmon_model::dumps::BiasDump::default(),
-    )
-    .context("writing aux bias dumps")?;
-    Ok(())
-}
-/// `logs/salmon_quant.log`: a concise run summary. salmon's log is more verbose,
-/// but downstream tools key off the JSON; this records the salient counters.
-fn write_quant_log(path: &Path, opts: &MapOptions, res: &MapResult) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).context("creating logs")?;
-    }
-    let pct = if res.num_processed > 0 {
-        100.0 * res.num_mapped as f64 / res.num_processed as f64
-    } else {
-        0.0
-    };
-    let end_time = crate::asctime_now();
-    let mut s = String::new();
-    s.push_str(&format!("salmon (rust port) v{SALMON_VERSION}\n"));
-    s.push_str(&format!("start: {}\n", res.start_time));
-    s.push_str(&format!("end:   {end_time}\n"));
-    s.push_str(&format!("library type: {}\n", res.library_type));
-    s.push_str(&format!(
-        "mapping type: {}\n",
-        if opts.sketch { "pseudo" } else { "mapping" }
-    ));
-    s.push_str(&format!("observed fragments: {}\n", res.num_processed));
-    s.push_str(&format!("mapped fragments:   {}\n", res.num_mapped));
-    s.push_str(&format!("mapping rate: {pct:.4}%\n"));
-    s.push_str("number of equivalence classes: 0\n");
-    s.push_str(&format!(
-        "fragment length mean (sd): {:.2} ({:.2})\n",
-        res.frag_len_mean, res.frag_len_sd
-    ));
-    std::fs::write(path, s).with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
-}
-
-/// `aux_info/ambig_info.tsv`: `UniqueCount\tAmbigCount` per `quant.sf` row, so the
-/// two files stay row-aligned (no decoys, like `quant_row_indices` everywhere else).
+/// Write the mapping-only output set into `opts.output_dir`: `cmd_info.json`,
+/// `lib_format_counts.json`, `aux_info/meta_info.json` and the fragment-length
+/// and (empty) bias dumps, with no `quant.sf` — like salmon's `--skipQuant`.
 ///
-/// A cheap confidence indicator: a transcript whose evidence is mostly unique is
-/// well determined, one whose evidence is mostly shared is not.
-fn write_ambig_info(path: &Path, res: &MapResult) -> Result<()> {
-    let mut w = std::io::BufWriter::new(
-        std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?,
-    );
-    writeln!(w, "UniqueCount\tAmbigCount")?;
-    // No eq-classes exist in the mapping pass: every row is 0/0 until the
-    // requant overwrites the file.
-    for _ in salmon_core::quant_row_indices(res.names.len(), res.first_decoy_index, res.num_decoys)
-    {
-        writeln!(w, "0\t0")?;
-    }
-    w.flush()?;
-    Ok(())
-}
-
-/// `cmd_info.json`: the run's inputs and key settings.
-///
-/// `#[derive(Serialize)]` generates the JSON encoding from the struct, so the
-/// field names below *are* the JSON keys — which is why several carry an explicit
-/// `rename` to match salmon's camelCase spelling.
-#[derive(Serialize)]
-struct CmdInfo {
-    salmon_version: String,
-    index: String,
-    #[serde(rename = "libType")]
-    lib_type: String,
-    output: String,
-    mates1: Vec<String>,
-    mates2: Vec<String>,
-    #[serde(rename = "unmatedReads")]
-    unmated_reads: Vec<String>,
-    threads: usize,
-    sketch: bool,
-}
-
-/// Render paths for the JSON outputs (they are recorded as text, not as
-/// platform-specific path objects).
-fn paths_to_strings(paths: &[std::path::PathBuf]) -> Vec<String> {
-    paths.iter().map(|p| p.display().to_string()).collect()
-}
-
-fn write_cmd_info(path: &Path, opts: &MapOptions, inf: &InferenceOptions) -> Result<()> {
-    let info = CmdInfo {
-        salmon_version: SALMON_VERSION.to_string(),
-        index: opts.index_dir.display().to_string(),
-        lib_type: inf.lib_type.clone(),
-        output: opts.output_dir.display().to_string(),
-        mates1: paths_to_strings(&opts.mates1),
-        mates2: paths_to_strings(&opts.mates2),
-        unmated_reads: paths_to_strings(&opts.unmated),
-        threads: opts.num_threads,
-        sketch: opts.sketch,
-    };
-    write_json(path, &info)
-}
-
-/// `lib_format_counts.json`: how the mapped fragments' observed library formats
-/// relate to the declared (or detected) library type — the first thing to check
-/// when a mapping rate looks wrong. The struct, its C++-matching field
-/// semantics, and its `num_incompatible_fragments` extension (#1130) live in
-/// [`salmon_core::LibFormatCountsFile`], shared with the alignment/RAD writer.
-fn write_lib_counts(
-    path: &Path,
+/// For a run whose last pass is [`map_to_rad`](crate::map_to_rad). A run that
+/// quantifies the RAD must not call this: `salmon_align::quantify_rad` writes
+/// the output set of the whole run.
+pub fn write_mapping_outputs(
     opts: &MapOptions,
+    inf: &InferenceOptions,
     res: &MapResult,
-) -> Result<Vec<crate::Diagnostic>> {
-    let mut read_files = paths_to_strings(&opts.mates1);
-    read_files.extend(paths_to_strings(&opts.mates2));
-    read_files.extend(paths_to_strings(&opts.unmated));
-    let counts = salmon_core::LibFormatCountsFile::new(
+) -> Result<()> {
+    let input = RunInput::Reads(opts.invocation());
+    let rows: Vec<usize> =
+        salmon_core::quant_row_indices(res.names.len(), res.first_decoy_index, res.num_decoys)
+            .collect();
+
+    // `lib_format_counts.json`: how the mapped fragments' observed library
+    // formats relate to the declared (or detected) library type — the first
+    // thing to check when a mapping rate looks wrong.
+    let read_files = match &input {
+        RunInput::Reads(inv) => inv.read_files(),
+        _ => Vec::new(),
+    };
+    let lib_counts = salmon_core::LibFormatCountsFile::new(
         read_files,
         res.library_type.clone(),
         res.num_mapped,
@@ -186,125 +51,11 @@ fn write_lib_counts(
         res.num_incompatible_fragments,
         &res.lib_format_counts,
     );
-    counts.log_warnings();
-    write_json(path, &counts)?;
-    Ok(counts.diagnostics())
-}
+    lib_counts.log_warnings();
 
-/// `aux_info/meta_info.json`: everything a downstream tool or a human needs to
-/// judge the run — provenance, settings, counters, timing and diagnostics.
-/// Shape of the positional-bias model: one model per transcript length class,
-/// each binned over the transcript's relative position. Reported as both
-/// numbers because either alone is ambiguous.
-#[derive(Serialize)]
-struct PosBiasShape {
-    length_classes: usize,
-    bins_per_class: usize,
-}
-
-#[derive(Serialize)]
-struct MetaInfo {
-    salmon_version: String,
-    samp_type: String,
-    opt_type: String,
-    quant_errors: Vec<String>,
-    num_libraries: usize,
-    library_types: Vec<String>,
-    frag_dist_length: usize,
-    frag_length_mean: f64,
-    frag_length_sd: f64,
-    /// provenance of the two fields above: observed data or the
-    /// `--fldMean`/`--fldSD` prior (see `FragLengthSource`)
-    frag_length_source: &'static str,
-    seq_bias_correct: bool,
-    gc_bias_correct: bool,
-    pos_bias_correct: bool,
-    num_bias_bins: usize,
-    /// salmon-rs extensions: the shapes of the bias models that actually ran.
-    /// `num_bias_bins` above cannot carry these (see its fill site), so without
-    /// them a reader had no way to learn what the running models looked like.
-    /// `None` when that correction was not requested, which is how a consumer
-    /// tells "off" from "on with N bins" (#1140 follow-up). Mirrored in the
-    /// shared alignment/RAD writer so every driver reports the same set.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    seq_bias_context_length: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    gc_bias_bins: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pos_bias_bins: Option<PosBiasShape>,
-    mapping_type: String,
-    /// how the index was built; omitted when the index predates recording it,
-    /// rather than reported as a `false` the run cannot actually vouch for
-    #[serde(skip_serializing_if = "Option::is_none")]
-    keep_duplicates: Option<bool>,
-    index_seq_hash: String,
-    index_name_hash: String,
-    index_seq_hash512: String,
-    index_name_hash512: String,
-    index_decoy_seq_hash: String,
-    index_decoy_name_hash: String,
-    num_valid_targets: usize,
-    num_decoy_targets: usize,
-    num_eq_classes: usize,
-    serialized_eq_classes: bool,
-    eq_class_properties: Vec<String>,
-    length_classes: Vec<u32>,
-    num_processed: u64,
-    num_mapped: u64,
-    num_dovetail_fragments: u64,
-    num_fragments_filtered_vm: u64,
-    num_alignments_below_threshold_for_mapped_fragments_vm: u64,
-    percent_mapped: f64,
-    num_decoy_fragments: u64,
-    /// fragment mass dropped in the final min-alpha redistribution (every member
-    /// of an equivalence class truncated); normally 0.
-    inference_truncated_mass: f64,
-    num_bootstraps: u32,
-    /// mapped fragments placed as orphans (only one mate mapped)
-    num_orphan: u64,
-    /// whether every field here is a true observation of the run.
-    ///
-    /// Mapping the reads directly supplies almost everything, but not quite
-    /// everything: an index built before it recorded how it was built cannot say,
-    /// and guessing would be worse than saying so. Each gap is listed below with
-    /// the upstream responsible, so it is actionable.
-    meta_info_complete: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    incomplete_meta_info_fields: Vec<crate::MissingMetaField>,
-    /// range-factorization bins used for equivalence classes (0 = disabled)
-    range_factorization_bins: u32,
-    /// EM/VBEM convergence
-    num_em_iterations: u32,
-    em_converged: bool,
-    /// per-component convergence of the EM/VBEM (absent off the component engine)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    em_components: Option<salmon_core::EmComponentsMeta>,
-    /// library format observed by the auto-detector (null if not observed)
-    detected_library_type: Option<String>,
-    /// which inference path produced these results: always `none` here (the
-    /// mapping pass estimates nothing; the requant rewrites this file with
-    /// `deterministic`, so `none` survives only a `--skipQuant` run). Pre-2.12
-    /// one-pass runs wrote `online` (#1140).
-    inference_path: &'static str,
-    /// total wall-clock seconds and peak resident set size (KiB, Linux)
-    total_time_seconds: f64,
-    peak_rss_kb: u64,
-    /// machine-readable run diagnostics / bad-input warnings
-    diagnostics: Vec<crate::Diagnostic>,
-    call: String,
-    start_time: String,
-    end_time: String,
-}
-
-fn write_meta_info(
-    path: &Path,
-    opts: &MapOptions,
-    inf: &InferenceOptions,
-    res: &MapResult,
-    lib_diags: &[crate::Diagnostic],
-) -> Result<()> {
     // Mapping the reads answers nearly everything directly; what it cannot
-    // answer comes from the index, which may predate recording it.
+    // answer comes from the index, which may predate recording it. Each gap is
+    // listed with the upstream responsible, so it is actionable.
     let mut missing_meta_info_fields = Vec::new();
     if res.keep_duplicates.is_none() {
         missing_meta_info_fields.push(crate::MissingMetaField::index(
@@ -313,24 +64,11 @@ fn write_meta_info(
              to record it",
         ));
     }
-    let percent_mapped = if res.num_processed > 0 {
-        100.0 * res.num_mapped as f64 / res.num_processed as f64
-    } else {
-        0.0
-    };
-    // The mapping pass draws no posterior samples.
-    let samp_type = "none";
-    // eq-class properties match salmon's default in-memory representation.
-    let eq_class_properties = if inf.range_factorization_bins > 0 {
-        vec!["range_factorized".to_string(), "gzipped".to_string()]
-    } else {
-        vec!["gzipped".to_string()]
-    };
     let meta = MetaInfo {
         salmon_version: SALMON_VERSION.to_string(),
-        samp_type: samp_type.to_string(),
+        // The mapping pass draws no posterior samples.
+        samp_type: "none".to_string(),
         opt_type: if inf.em.use_vbem { "vb" } else { "em" }.to_string(),
-        quant_errors: vec![],
         num_libraries: 1,
         library_types: vec![res.library_type.clone()],
         frag_dist_length: res.frag_len_dist.len(),
@@ -338,29 +76,10 @@ fn write_meta_info(
         frag_length_sd: res.frag_len_sd,
         frag_length_source: res.frag_len_source.as_str(),
         seq_bias_correct: inf.seq_bias,
+        // No bias model was built: bias correction happens when the RAD is
+        // quantified.
         gc_bias_correct: false,
         pos_bias_correct: inf.pos_bias,
-        // Not the seq/GC/pos bin count, despite the name. C++ salmon writes
-        // `bcounts.size()` here (`GZipWriter.cpp:532`), where `bcounts` is the
-        // *legacy* k-mer read-bias histogram `ReadKmerDist<6>` — a compile-time
-        // 4^6, identical on every run, describing the length of
-        // `observed_bias.gz` and nothing else. This port dropped that model in
-        // favour of SBModel/GC/positional and emits `observed_bias.gz` only as a
-        // neutral one-element stub (`salmon_model::dumps::write_aux_bias_dumps`),
-        // so the quantity the field names has no value here to report.
-        //
-        // Putting a seq/GC/positional count here would hand a C++-schema reader
-        // a number in the wrong unit, so this stays 0 (the value C++ itself
-        // writes in its empty-meta path) and the real shapes are reported
-        // beside it in the salmon-rs fields below. Deliberately NOT surfaced
-        // via `MissingMetaField`, which reports what an *input* could not
-        // supply, not a field whose C++ meaning no longer applies.
-        num_bias_bins: 0,
-        // The counts the field above cannot carry, measured from the models
-        // this run produced rather than from the requested options.
-        seq_bias_context_length: None,
-        gc_bias_bins: None,
-        pos_bias_bins: None,
         mapping_type: if opts.sketch { "pseudo" } else { "mapping" }.to_string(),
         keep_duplicates: res.keep_duplicates,
         index_seq_hash: res.index_seq_hash.clone(),
@@ -384,10 +103,10 @@ fn write_meta_info(
             res.first_decoy_index
                 .map_or(0, |fdi| res.names.len().saturating_sub(fdi))
         },
-        num_eq_classes: 0,
         // The classes are built (and dumped) by the quantification pass.
+        num_eq_classes: 0,
         serialized_eq_classes: false,
-        eq_class_properties,
+        eq_class_properties: eq_class_properties(inf.range_factorization_bins),
         length_classes: res.length_classes.clone(),
         num_processed: res.num_processed,
         num_mapped: res.num_mapped,
@@ -395,39 +114,65 @@ fn write_meta_info(
         num_fragments_filtered_vm: res.num_fragments_filtered_vm,
         num_alignments_below_threshold_for_mapped_fragments_vm: res
             .num_alignments_below_threshold_for_mapped_fragments_vm,
-        percent_mapped,
+        percent_mapped: percent_mapped(res.num_processed, res.num_mapped),
         num_decoy_fragments: res.num_decoy_fragments,
-        inference_truncated_mass: 0.0,
-        num_bootstraps: 0,
-        num_orphan: res.num_orphan,
+        num_orphan: Some(res.num_orphan),
         meta_info_complete: missing_meta_info_fields.is_empty(),
         incomplete_meta_info_fields: missing_meta_info_fields,
-        range_factorization_bins: inf.range_factorization_bins,
+        range_factorization_bins_mapping_only: Some(inf.range_factorization_bins),
+        // The rough bias-seed EM, when it ran: the only iterations this pass
+        // performs.
         num_em_iterations: res.em_iters,
         em_converged: res.em_converged,
         em_components: res.em_components.as_ref().map(|c| c.to_meta()),
         detected_library_type: res.detected_library_type.clone(),
+        // Nothing was inferred. Quantified runs report `deterministic`;
+        // pre-2.12 one-pass runs wrote `online` (#1140).
         inference_path: "none",
         total_time_seconds: res.total_seconds,
         peak_rss_kb: res.peak_rss_kb,
+        // The library-format warnings are structured diagnostics too: recorded
+        // alongside the run's own, so a pipeline that only keeps the output
+        // directory sees them (#1140).
         diagnostics: {
             let mut d = res.diagnostics.clone();
-            d.extend(lib_diags.iter().cloned());
+            d.extend(lib_counts.diagnostics());
             d
         },
         call: "quant".to_string(),
         start_time: res.start_time.clone(),
         end_time: crate::asctime_now(),
+        // Everything else describes inference, bias models or alignment
+        // provenance, of which a mapping-only run has none.
+        ..MetaInfo::default()
     };
-    write_json(path, &meta)
-}
 
-/// Write any serializable value as pretty-printed JSON. Pretty rather than
-/// compact because these files are read by people as often as by tools.
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let json = serde_json::to_string_pretty(value)?;
-    std::fs::write(path, json).with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
+    write_output_set(&OutputSet {
+        dir: &opts.output_dir,
+        names: &res.names,
+        lengths: &res.lengths,
+        rows: &rows,
+        quant: None,
+        cmd_info: &CmdInfo::new(&input, &inf.lib_type, &opts.output_dir),
+        lib_format_counts: &lib_counts,
+        meta: &meta,
+        bootstraps: &[],
+        frag_len_dist: &res.frag_len_dist,
+        bias_dump: &salmon_model::dumps::BiasDump::default(),
+        dump_bias_models: false,
+        ambig: None,
+        log: LogSummary {
+            kind: LogKind::MappingOnly,
+            start_time: &res.start_time,
+            library_type: &res.library_type,
+            sketch: opts.sketch,
+            num_processed: res.num_processed,
+            num_mapped: res.num_mapped,
+            num_eq_classes: 0,
+            frag_len_mean: res.frag_len_mean,
+            frag_len_sd: res.frag_len_sd,
+        },
+    })
 }
 
 #[cfg(test)]

@@ -574,7 +574,9 @@ fn deterministic_mapping_pass_reports_incompatible_fragments() {
     let inf = InferenceOptions::new("ISR");
     opts.num_threads = 1;
     std::fs::create_dir_all(&out).unwrap();
-    map_to_rad(&opts, &inf, &out.join("intermediate_mappings.rad")).expect("mapping pass");
+    let mapped =
+        map_to_rad(&opts, &inf, &out.join("intermediate_mappings.rad")).expect("mapping pass");
+    salmon_quant::write_mapping_outputs(&opts, &inf, &mapped).expect("mapping-only outputs");
 
     let s = std::fs::read_to_string(out.join("lib_format_counts.json")).unwrap();
     let v: serde_json::Value = serde_json::from_str(&s).unwrap();

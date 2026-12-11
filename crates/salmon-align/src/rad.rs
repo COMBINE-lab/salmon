@@ -19,7 +19,7 @@
 //! Quantifies from a RAD file of mappings instead of FASTQ/BAM, taking a path
 //! analogous to alignment mode: each fragment's placements are turned into a
 //! weighted equivalence class, then the shared inference (EM/VBEM + bootstrap/
-//! Gibbs) and output (`write_outputs`) run exactly as for BAM input.
+//! Gibbs) and output (`output::write_quant_outputs`) run exactly as for BAM input.
 //!
 //! Accepts:
 //!   * **piscem `map-bulk`** RAD (`bulk_with_pos`) — sketch-style, no scores, all
@@ -1055,9 +1055,9 @@ struct RadTallies {
     orphans: AtomicU64,
     /// records judged against a known expected format with at least one
     /// strand-compatible placement / with none (#1130). Feed
-    /// `lib_format_counts.json`, so a requant — including phase 2 of
-    /// `--deterministic`, which rewrites that file into the final output
-    /// directory — reports measured values rather than a hardcoded 1.0.
+    /// `lib_format_counts.json`, so a requant — which is the pass that writes
+    /// that file for every quantified run — reports measured values rather
+    /// than a hardcoded 1.0.
     frags_compat: AtomicU64,
     frags_incompat: AtomicU64,
     /// per-observed-format fragment counts (`counts[format_id]`): one count per
@@ -2624,7 +2624,7 @@ pub fn quantify_rad(
         peak_rss_kb: salmon_core::peak_rss_kb(),
         diagnostics,
     };
-    crate::write_outputs(opts, run, &result)?;
+    crate::output::write_quant_outputs(opts, run, &result)?;
     timer.mark("output");
     Ok(result)
 }

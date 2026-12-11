@@ -28,8 +28,11 @@
 //!    was requested, run a short EM over naive equivalence classes for rough
 //!    abundances that seed the requant's bias model.
 //! 4. **Bake** the FLD, library format, counters and seed abundances into the
-//!    RAD header, and write the mapping-pass metadata (what `--skipQuant`
-//!    ships).
+//!    RAD header, and return the pass's counters ([`MapResult`]).
+//!
+//! The pass writes no metadata. A run that quantifies the RAD reports itself
+//! once, when that is done; a run that stops here (`--skipQuant`) calls
+//! [`write_mapping_outputs`] with the returned [`MapResult`].
 
 mod bam;
 pub mod decode;
@@ -56,7 +59,7 @@ pub use salmon_rad::ChunkCodec;
 
 use processor::{QuantProcessor, Shared, UnmappedWriter};
 
-pub use output::write_outputs;
+pub use output::write_mapping_outputs;
 
 pub use salmon_core::ProgressCounters;
 
@@ -172,10 +175,11 @@ impl MapOptions {
 
 pub use salmon_core::{Diagnostic, MissingMetaField};
 
-/// Mapping-pass results (also written to disk by [`write_outputs`]): the
-/// counters and provenance that end up in `meta_info.json` and
-/// `lib_format_counts.json`. There are no abundances here — those come from
-/// quantifying the RAD the pass wrote.
+/// Mapping-pass results: the counters and provenance the pass observed. There
+/// are no abundances here — those come from quantifying the RAD the pass
+/// wrote, and that quantification reports the run. [`write_mapping_outputs`]
+/// puts these on disk as the run's `meta_info.json` and
+/// `lib_format_counts.json` when the run stops after mapping instead.
 ///
 /// Per-reference vectors are indexed by reference id and cover *all*
 /// references including decoys.
@@ -277,8 +281,12 @@ pub struct MapResult {
 
 /// Map the reads to a RAD file at `rad_path`, baking the fragment-length
 /// distribution, library format, mapping counters and (with bias correction
-/// requested) rough seed abundances into its header, and write the
-/// mapping-pass metadata into `opts.output_dir`.
+/// requested) rough seed abundances into its header.
+///
+/// Nothing but the RAD (and any `--writeMappings`/`--writeBam`/
+/// `--writeUnmappedNames` output) is written: the returned [`MapResult`] is
+/// the pass's account of itself, for [`write_mapping_outputs`] when the run
+/// stops here.
 ///
 /// This estimates **no abundances**: quantify the RAD with
 /// [`salmon_align::quantify_rad`] for those, passing the same `inf`. Of the
@@ -903,9 +911,6 @@ pub fn map_to_rad(opts: &MapOptions, inf: &InferenceOptions, rad_path: &Path) ->
         diagnostics,
     };
 
-    tracing::info!("writing results to {}", opts.output_dir.display());
-    write_outputs(opts, inf, &result)?;
-    timer.mark("output");
     Ok(result)
 }
 

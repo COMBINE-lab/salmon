@@ -1594,10 +1594,10 @@ fn run_deterministic(
     // phase 1 finishes (its counters do not advance during the requant).
     spinner: Option<ProgressGuard>,
 ) -> Result<()> {
-    // Wall-clock accounting spans both phases: phase 2 rewrites
-    // `meta_info.json` into the final output directory, and its
-    // `total_time_seconds` must cover the whole run, not just the requant
-    // (#1140: a 10M-pair run otherwise reports ~0.4s against minutes of wall).
+    // Wall-clock accounting spans both phases: phase 2 writes the run's
+    // `meta_info.json`, and its `total_time_seconds` must cover the whole
+    // run, not just the requant (#1140: a 10M-pair run otherwise reports
+    // ~0.4s against minutes of wall).
     let run_start = std::time::Instant::now();
     // Only seq/GC bias read the reference bases; positional bias needs just
     // the transcript lengths, which the RAD header carries.
@@ -1650,7 +1650,17 @@ fn run_deterministic(
     // intermediate. Alignment mode already worked this way.
     let stop_after_mapping = inf.skip_quant;
     remove_previous_quant_files(out_dir)?;
-    let map_res = match map_to_rad(&map_opts, inf, &rad_path) {
+    // The mapping pass returns its counters and writes no metadata: a run
+    // that goes on to quantify reports everything once, at the end. Only when
+    // mapping is the whole run is this pass's own account the run's output.
+    let mapped = map_to_rad(&map_opts, inf, &rad_path).and_then(|res| {
+        if stop_after_mapping {
+            tracing::info!("writing results to {}", out_dir.display());
+            salmon_quant::write_mapping_outputs(&map_opts, inf, &res)?;
+        }
+        Ok(res)
+    });
+    let map_res = match mapped {
         Ok(r) => r,
         Err(e) => {
             if !explicit {

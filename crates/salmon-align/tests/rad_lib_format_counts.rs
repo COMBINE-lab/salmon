@@ -1,11 +1,11 @@
 //! RAD-input quantification must report measured strand-compatibility counts in
 //! `lib_format_counts.json` (#1130), not the historical hardcoded `1.0`.
 //!
-//! This is what makes the full `--deterministic` flow correct: its phase 2 is a
-//! RAD requant into the final output directory, whose `write_outputs` rewrites
-//! the mapping pass's `lib_format_counts.json`. If the requant did not measure,
-//! every deterministic run would end with placeholder values no matter what the
-//! mapping pass tallied — which is exactly the bug this test would catch.
+//! This is what makes every two-phase run correct: its phase 2 is a RAD requant,
+//! and that pass is the one that writes the run's `lib_format_counts.json`. If
+//! the requant did not measure, every run would end with placeholder values no
+//! matter what the mapping pass tallied — which is exactly the bug this test
+//! would catch.
 
 use std::path::Path;
 
