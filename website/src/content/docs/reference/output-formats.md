@@ -414,6 +414,11 @@ Three salmon-relevant details on top of the base format:
   these to quantify in a single pass and to apply `-l A` concordance filtering
   without re-inference; a piscem RAD carries none of them and is handled with an
   extra derivation pass.
+  A single-end RAD's distribution is the writing run's prior, and the `u8` tag
+  `se_prior_explicit` records its origin: `1` when `--fldMean` or `--fldSD` was
+  supplied, `0` for salmon's default, and absent (or any other value) when
+  unknown, as in files written before 2.14.0. A paired-end RAD does not carry
+  the tag.
 - **Mapping-pass provenance.** A RAD holds only the fragments that *mapped*, so
   nothing in the records can say how many were *observed*. Without that, a
   requant reports a 100% mapping rate by construction. salmon therefore records
