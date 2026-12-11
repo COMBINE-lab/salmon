@@ -81,11 +81,20 @@ pub fn write_via_rename(
     use std::io::Write as _;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
-    let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-    write(&mut w)?;
-    w.flush()?;
-    drop(w);
-    std::fs::rename(&tmp, path)
+    // Never truncate an existing sibling, including a symlink. A stale
+    // temporary left by a killed process requires explicit removal.
+    let file = std::fs::File::create_new(&tmp)?;
+    let result = (|| {
+        let mut w = std::io::BufWriter::new(file);
+        write(&mut w)?;
+        w.flush()?;
+        drop(w);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// The output-row indices for a reference table laid out as
@@ -245,5 +254,30 @@ impl<'a> IntoIterator for &'a RefSeqs {
 
     fn into_iter(self) -> Self::IntoIter {
         Box::new(self.iter())
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use std::{fs, io, io::Write};
+
+    #[test]
+    fn removes_only_its_own_temporary_on_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("output");
+        let tmp = root.path().join("output.tmp");
+        fs::write(&path, "old").unwrap();
+        let result = write_via_rename(&path, |w| {
+            w.write_all(b"partial")?;
+            Err(io::Error::other("injected failure"))
+        });
+        assert!(result.is_err());
+        assert!(!tmp.exists());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        fs::write(&tmp, "other").unwrap();
+        assert!(write_via_rename(&path, |_| Ok(())).is_err());
+        assert_eq!(fs::read(&tmp).unwrap(), b"other");
+        assert_eq!(fs::read(&path).unwrap(), b"old");
     }
 }
