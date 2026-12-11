@@ -1700,23 +1700,61 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     rad_source::run(source, &inf, &args.output, &placement, gene_map.as_ref())
 }
 
-/// The rerun cleanup unlinks these two entries even before reading the input.
-/// Compare both directory entries (including symlinks) and resolved files.
-/// This check assumes one writer and a stable directory during the run.
+/// Protect the two tables removed by rerun cleanup and the JSON records
+/// published by the shared writer. Assume a single writer and stable paths.
 fn check_table_paths(args: &QuantArgs) -> Result<()> {
     fn entry(p: &std::path::Path) -> std::io::Result<PathBuf> {
+        use std::path::Component;
         let absolute = std::path::absolute(p)?;
-        if let (Some(dir), Some(name)) = (absolute.parent(), absolute.file_name()) {
-            if let Ok(real) = dir.canonicalize() {
-                return Ok(real.join(name));
+        let (Some(dir), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+            return Ok(absolute);
+        };
+        // create_dir_all can make a path such as out/new/../quant.sf
+        // resolve after this check. Resolve the existing prefix first,
+        // including symlinks, then account for the missing components.
+        for prefix in dir.ancestors() {
+            match prefix.canonicalize() {
+                Ok(mut real) => {
+                    for part in dir.strip_prefix(prefix).unwrap().components() {
+                        match part {
+                            Component::ParentDir => {
+                                real.pop();
+                            }
+                            Component::Normal(c) => {
+                                real.push(c);
+                                // We can return to existing directories after "..".
+                                match real.canonicalize() {
+                                    Ok(path) => real = path,
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            _ => (),
+                        }
+                    }
+                    return Ok(real.join(name));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
             }
         }
-        Ok(absolute)
+        Err(std::io::Error::other("no resolvable parent directory"))
     }
-    let tables = ["quant.sf", "quant.genes.sf"].map(|name| args.output.join(name));
+    let tables = [
+        "quant.sf",
+        "quant.genes.sf",
+        "cmd_info.json",
+        "lib_format_counts.json",
+        "aux_info/meta_info.json",
+    ]
+    .map(|name| args.output.join(name));
     let targets: Vec<_> = tables
         .iter()
-        .map(|table| Ok::<_, std::io::Error>((entry(table)?, table.canonicalize().ok())))
+        .map(|table| {
+            let name = entry(table)?;
+            let resolved = name.canonicalize().ok();
+            Ok::<_, std::io::Error>((name, resolved))
+        })
         .collect::<std::io::Result<_>>()?;
     let paths = args
         .mates1
@@ -1735,12 +1773,21 @@ fn check_table_paths(args: &QuantArgs) -> Result<()> {
         .chain(&args.write_bam);
     for path in paths {
         let name = entry(path)?;
-        let real = path.canonicalize().ok();
+        let real = name.canonicalize().ok();
         for (table, (other, resolved)) in tables.iter().zip(&targets) {
             anyhow::ensure!(
-                name != *other && !(real.is_some() && real == *resolved),
-                "{} conflicts with the output table {}. Choose a different path or output directory.",
-                path.display(), table.display()
+                name != *other
+                    && real.as_ref() != Some(other)
+                    && resolved.as_ref() != Some(&name)
+                    && !(real.is_some() && real == *resolved),
+                "{} conflicts with the output {} {}. Choose a different path or output directory.",
+                path.display(),
+                if table.extension().is_some_and(|x| x == "sf") {
+                    "table"
+                } else {
+                    "record"
+                },
+                table.display()
             );
         }
     }

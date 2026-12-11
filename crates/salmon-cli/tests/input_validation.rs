@@ -1431,3 +1431,34 @@ fn failed_supporting_outputs_do_not_publish_new_metadata() {
         assert_eq!(out.join("quant.sf").is_file(), name == "boot");
     }
 }
+
+#[test]
+fn output_collisions_are_detected_before_creating_missing_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let out = root.join("new").join("..");
+    for file in [
+        "quant.sf",
+        "quant.genes.sf",
+        "cmd_info.json",
+        "lib_format_counts.json",
+        "aux_info/meta_info.json",
+    ] {
+        let input = root.join(file);
+        std::fs::create_dir_all(input.parent().unwrap()).unwrap();
+        std::fs::write(&input, b"preserve").unwrap();
+        for (rad, dest) in [(&input, &out), (&out.join(file), &root.to_path_buf())] {
+            let o = run(&[
+                os("quant"),
+                os("--rad"),
+                rad.as_os_str(),
+                os("-o"),
+                dest.as_os_str(),
+            ]);
+            assert!(!o.status.success());
+            assert!(String::from_utf8_lossy(&o.stderr).contains("conflicts with the output"));
+            assert_eq!(std::fs::read(&input).unwrap(), b"preserve");
+        }
+    }
+    assert!(!root.join("new").exists());
+}
