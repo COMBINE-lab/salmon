@@ -79,11 +79,27 @@ pub fn write_via_rename(
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     use std::io::Write as _;
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    // Never truncate an existing sibling, including a symlink. A stale
-    // temporary left by a killed process requires explicit removal.
-    let file = std::fs::File::create_new(&tmp)?;
+    // The temporary is created exclusively under a name of this process's
+    // own (`<path>.tmp.<pid>`, then `.<pid>.<n>`), so it never truncates a
+    // file it did not create (a user's `<path>.tmp`, a symlink) and a
+    // temporary stranded by a killed run does not block the next one.
+    let (file, tmp) = {
+        let mut attempt = 0u32;
+        loop {
+            let mut tmp = path.as_os_str().to_owned();
+            tmp.push(format!(".tmp.{}", std::process::id()));
+            if attempt > 0 {
+                tmp.push(format!(".{attempt}"));
+            }
+            match std::fs::File::create_new(&tmp) {
+                Ok(f) => break (f, tmp),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 64 => {
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
     let result = (|| {
         let mut w = std::io::BufWriter::new(file);
         write(&mut w)?;
@@ -266,18 +282,36 @@ mod publication_tests {
     fn removes_only_its_own_temporary_on_failure() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("output");
-        let tmp = root.path().join("output.tmp");
         fs::write(&path, "old").unwrap();
+        let names = |root: &std::path::Path| {
+            let mut v: Vec<_> = fs::read_dir(root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            v.sort();
+            v
+        };
         let result = write_via_rename(&path, |w| {
             w.write_all(b"partial")?;
             Err(io::Error::other("injected failure"))
         });
         assert!(result.is_err());
-        assert!(!tmp.exists());
+        assert_eq!(names(root.path()), ["output"]);
         assert_eq!(fs::read(&path).unwrap(), b"old");
-        fs::write(&tmp, "other").unwrap();
-        assert!(write_via_rename(&path, |_| Ok(())).is_err());
-        assert_eq!(fs::read(&tmp).unwrap(), b"other");
-        assert_eq!(fs::read(&path).unwrap(), b"old");
+
+        // Files it did not create are left alone and do not block the write:
+        // the classic `.tmp` sibling, and a temporary stranded under this
+        // process's own name (a recycled pid).
+        let other = root.path().join("output.tmp");
+        let stranded = root
+            .path()
+            .join(format!("output.tmp.{}", std::process::id()));
+        fs::write(&other, "other").unwrap();
+        fs::write(&stranded, "stranded").unwrap();
+        write_via_rename(&path, |w| w.write_all(b"new")).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+        assert_eq!(fs::read(&stranded).unwrap(), b"stranded");
+        assert_eq!(names(root.path()).len(), 3);
     }
 }

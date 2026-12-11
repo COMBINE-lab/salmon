@@ -415,7 +415,7 @@ pub(crate) fn run(
         let parent = rad.path.parent().expect("automatic RAD has a parent");
         Some(
             tempfile::Builder::new()
-                .prefix(".salmon-rad-")
+                .prefix("intermediate_rad.staging-")
                 .tempdir_in(parent)
                 .with_context(|| format!("staging a RAD in {}", parent.display()))?,
         )

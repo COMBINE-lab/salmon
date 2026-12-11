@@ -391,5 +391,5 @@ fn rerun_preserves_previous_rad_and_unrelated_siblings() {
         .unwrap()
         .file_name()
         .to_string_lossy()
-        .starts_with(".salmon-rad-")));
+        .starts_with("intermediate_rad.staging-")));
 }
