@@ -66,6 +66,10 @@ pub struct PosBiasShape {
 pub struct PosteriorSamplerMeta {
     /// `gibbs` or `nuts`
     pub engine: &'static str,
+    /// lengths of the contiguous chains, in the row order of the sample matrix
+    pub chain_lengths: Vec<u32>,
+    /// `transcript` or `nucleotide`: what the resolved base prior applies to
+    pub prior_unit: &'static str,
     pub num_samples: u32,
     /// Gibbs rounds or NUTS sweeps between recorded samples
     pub thinning_factor: u32,
@@ -97,6 +101,12 @@ impl From<&salmon_infer::SamplerReport> for PosteriorSamplerMeta {
     fn from(r: &salmon_infer::SamplerReport) -> Self {
         Self {
             engine: r.sampler.as_str(),
+            chain_lengths: r.sampler.chain_lengths(r.num_samples),
+            prior_unit: if r.per_transcript_prior {
+                "transcript"
+            } else {
+                "nucleotide"
+            },
             num_samples: r.num_samples,
             thinning_factor: r.thinning,
             min_transcript_prior: r.min_transcript_prior,
@@ -202,6 +212,10 @@ pub struct MetaInfo {
     /// member of an equivalence class truncated); normally 0.
     pub inference_truncated_mass: f64,
     pub num_bootstraps: u32,
+    /// the requested `--seed` (0 = salmon's fixed seeds) of the bootstrap or
+    /// posterior replicates; omitted when the run wrote none
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replicate_seed: Option<u64>,
     /// which engine drew the Gibbs samples, with its settings and (for NUTS)
     /// diagnostics; omitted when no Gibbs samples were drawn (a bootstrap run,
     /// a run without replicates, a mapping-only run). `samp_type` stays
@@ -911,6 +925,7 @@ pub(crate) fn write_quant_outputs(
         num_decoy_fragments: res.provenance.counters.map_or(0, |c| c.num_decoy_fragments),
         inference_truncated_mass: res.inference_truncated_mass,
         num_bootstraps: res.bootstraps.len() as u32,
+        replicate_seed: (!res.bootstraps.is_empty()).then_some(opts.seed),
         posterior_sampler: res.posterior_report.as_ref().map(Into::into),
         num_orphan: res.num_orphan,
         meta_info_complete: incomplete_meta_info_fields.is_empty(),

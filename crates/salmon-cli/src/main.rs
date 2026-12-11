@@ -793,12 +793,12 @@ struct QuantArgs {
     // `--bamCompressThreads` without `--writeBam` already hard-errors.
     #[arg(long = "thinningFactor", value_parser = clap::value_parser!(u32).range(1..))]
     thinning_factor: Option<u32>,
-    /// Engine that draws the --numGibbsSamples posterior samples: `gibbs`
-    /// (default) or `nuts`, a blocked No-U-Turn sampler that draws the same
-    /// posterior and mixes where Gibbs cannot (highly expressed families of
-    /// near-identical isoforms). NUTS needs a per-transcript prior of at least
-    /// 0.5, so it cannot be combined with --useEM, --meta or a small
-    /// --perNucleotidePrior. Default --thinningFactor: 16 for gibbs, 1 for nuts.
+    /// Select the engine for --numGibbsSamples. The default is `gibbs`.
+    /// The blocked No-U-Turn sampler (`nuts`) can improve mixing for
+    /// highly expressed families of near-identical isoforms. It requires
+    /// a per-transcript prior of at least 0.5. Under --useEM, --meta or a
+    /// smaller per-nucleotide base prior, pass --gibbsPrior 0.5 or higher.
+    /// Default --thinningFactor is 16 for gibbs and 1 for nuts.
     // Option-typed so passing it without --numGibbsSamples can be reported.
     #[arg(long = "posteriorSampler", value_enum)]
     posterior_sampler: Option<PosteriorSamplerArg>,

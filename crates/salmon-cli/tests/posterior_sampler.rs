@@ -131,6 +131,7 @@ fn unsupported_priors_are_refused_before_any_work() {
         for (flags, wants) in &cases {
             let mut v = vec![os("-l"), os("A")];
             v.extend(input.iter().copied());
+            v.extend([os("-g"), missing.as_os_str()]);
             v.extend(flags.iter().map(|f| os(f)));
             v.extend([
                 os("--numGibbsSamples"),
@@ -402,5 +403,41 @@ fn unrepresentable_posterior_prior_is_rejected_before_publication() {
             stderr(&o)
         );
         assert!(!out.join("aux_info/bootstrap/bootstraps.gz").exists());
+    }
+}
+
+#[test]
+fn replicate_provenance_includes_seed_and_chain_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let sam = contested_sam(dir.path());
+    for (tag, reps, n) in [
+        ("bootstrap", "--numBootstraps", "2"),
+        ("posterior", "--numGibbsSamples", "51"),
+    ] {
+        let out = dir.path().join(tag);
+        let o = quant(&[
+            os("-a"),
+            sam.as_os_str(),
+            os("-p"),
+            os("1"),
+            os("-o"),
+            out.as_os_str(),
+            os("--seed"),
+            os("42"),
+            os(reps),
+            os(n),
+        ]);
+        assert!(o.status.success(), "{}", stderr(&o));
+        let m = meta(&out);
+        assert_eq!(m["replicate_seed"], 42);
+        if tag == "posterior" {
+            assert_eq!(
+                m["posterior_sampler"]["chain_lengths"],
+                serde_json::json!([25, 26])
+            );
+            assert_eq!(m["posterior_sampler"]["prior_unit"], "transcript");
+        } else {
+            assert!(m.get("posterior_sampler").is_none());
+        }
     }
 }

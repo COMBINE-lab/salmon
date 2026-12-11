@@ -235,6 +235,23 @@ impl PosteriorSampler {
         }
     }
 
+    /// Lengths of contiguous chains in output row order. Gibbs restarts
+    /// from the point estimate for each chain. The last gets the remainder.
+    pub fn chain_lengths(self, samples: u32) -> Vec<u32> {
+        if samples == 0 {
+            return Vec::new();
+        }
+        let n = match (self, samples) {
+            (Self::Gibbs, 200..) => 8,
+            (Self::Gibbs, 100..) => 4,
+            (Self::Gibbs, 50..) => 2,
+            _ => 1,
+        };
+        let mut lengths = vec![samples / n; n as usize];
+        lengths[n as usize - 1] += samples % n;
+        lengths
+    }
+
     /// The smallest per-transcript prior this engine supports (0 = any).
     pub fn min_prior(self) -> f64 {
         match self {
@@ -483,6 +500,8 @@ pub struct SamplerReport {
     pub thinning: u32,
     /// the smallest per-transcript prior of the configuration
     pub min_transcript_prior: f64,
+    /// Whether the resolved base prior applies per transcript.
+    pub per_transcript_prior: bool,
     /// NUTS diagnostics (`None` for Gibbs)
     pub nuts: Option<crate::nuts::NutsStats>,
 }
@@ -608,6 +627,7 @@ pub fn posterior_sample(
         num_samples: opts.num_samples,
         thinning: opts.thinning,
         min_transcript_prior: opts.min_transcript_prior(),
+        per_transcript_prior: opts.per_transcript_prior,
         nuts,
     };
     (samples, report)
@@ -885,32 +905,15 @@ pub fn gibbs_sample(
         }
     }
 
-    // Chain layout: salmon uses 1/2/4/8 chains by sample count.
-    //
-    // More chains means more parallelism, but each still pays its own thinning
-    // cost per sample, so splitting a small request across many chains would be
-    // pure overhead.
-    let nchains: usize = if num_samples >= 200 {
-        8
-    } else if num_samples >= 100 {
-        4
-    } else if num_samples >= 50 {
-        2
-    } else {
-        1
-    };
-    let step = num_samples / nchains;
-    // chain c produces samples [c*step .. c*step+len_c)
-    // The last chain absorbs the remainder of an uneven division.
-    let bounds: Vec<(usize, usize)> = (0..nchains)
-        .map(|c| {
-            let start = c * step;
-            let end = if c == nchains - 1 {
-                num_samples
-            } else {
-                (c + 1) * step
-            };
-            (start, end)
+    let lengths = PosteriorSampler::Gibbs.chain_lengths(opts.num_samples);
+    let nchains = lengths.len();
+    let mut offset = 0;
+    let bounds: Vec<_> = lengths
+        .into_iter()
+        .map(|n| {
+            let start = offset;
+            offset += n as usize;
+            (start, offset)
         })
         .collect();
 
