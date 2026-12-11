@@ -3,7 +3,8 @@
 //! the RAD is produced + fully baked (so requant is single-pass), mass is
 //! conserved, and the whole pipeline is reproducible run-to-run.
 
-use salmon_align::{quantify_rad, write_alignment_rad, AlignQuantOptions};
+mod common;
+use common::Opts;
 use salmon_rad::ChunkCodec;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -50,10 +51,10 @@ fn write_sam(dir: &Path) -> PathBuf {
     path
 }
 
-fn opts_for(sam: &Path, out: &Path) -> AlignQuantOptions {
-    let mut o = AlignQuantOptions::new(sam.to_path_buf(), out.to_path_buf());
-    o.lib_type = "IU".to_string();
-    o.no_error_model = true; // lengths from @SQ; deterministic mode is score-based
+fn opts_for(sam: &Path, out: &Path) -> Opts {
+    let mut o = Opts::bam(sam, out);
+    o.inf.lib_type = "IU".to_string();
+    o.input.no_error_model = true; // lengths from @SQ; deterministic mode is score-based
     o
 }
 
@@ -80,12 +81,12 @@ fn deterministic_bam_writes_rad_and_quantifies() {
     std::fs::create_dir_all(&out).unwrap();
     let opts = opts_for(&sam, &out);
     let rad = dir.path().join("mappings.rad");
-    let summary = write_alignment_rad(&opts, &rad, ChunkCodec::None).unwrap();
+    let summary = opts.write_rad(&rad).unwrap();
     assert!(rad.exists(), "RAD must be written");
     assert_eq!(summary.num_mapped, 90, "40 + 20 + 30 fragments");
 
     // Phase 2: quantify from the RAD.
-    let res = quantify_rad(&opts, &rad).unwrap();
+    let res = opts.quantify(&rad).unwrap();
     let counts = quant_counts(&out);
     assert_eq!(counts.len(), 2, "two transcripts");
     let total: f64 = counts.iter().map(|(_, c)| c).sum();
@@ -181,16 +182,16 @@ fn deterministic_bam_error_model_prefers_correct_and_reproduces() {
     let run = |tag: &str, error_model: bool| -> Vec<(String, f64)> {
         let out = dir.path().join(tag);
         std::fs::create_dir_all(&out).unwrap();
-        let mut opts = AlignQuantOptions::new(sam.clone(), out.clone());
-        opts.lib_type = "IU".to_string();
+        let mut opts = Opts::bam(&sam, &out);
+        opts.inf.lib_type = "IU".to_string();
         // The error model is opt-in (`--errorModel`) and needs a transcriptome.
-        opts.deterministic_error_model = error_model;
+        opts.input.deterministic_error_model = error_model;
         if error_model {
-            opts.transcripts = Some(fasta.clone());
+            opts.set_transcripts(fasta.clone());
         }
         let rad = dir.path().join(format!("{tag}.rad"));
-        write_alignment_rad(&opts, &rad, ChunkCodec::None).unwrap();
-        quantify_rad(&opts, &rad).unwrap();
+        opts.write_rad(&rad).unwrap();
+        opts.quantify(&rad).unwrap();
         let mut c = quant_counts(&out);
         c.sort_by(|a, b| a.0.cmp(&b.0));
         c
@@ -234,8 +235,8 @@ fn deterministic_bam_is_reproducible() {
         std::fs::create_dir_all(&out).unwrap();
         let opts = opts_for(&sam, &out);
         let rad = dir.path().join(format!("{tag}.rad"));
-        write_alignment_rad(&opts, &rad, ChunkCodec::None).unwrap();
-        quantify_rad(&opts, &rad).unwrap();
+        opts.write_rad(&rad).unwrap();
+        opts.quantify(&rad).unwrap();
         quant_counts(&out)
     };
 
@@ -294,9 +295,7 @@ fn warning_for(dir: &Path, name: &str, policy: impl Fn(usize) -> Option<i32>) ->
     std::fs::create_dir_all(&out).unwrap();
     let opts = opts_for(&sam, &out);
     let rad = dir.join(format!("{name}.rad"));
-    write_alignment_rad(&opts, &rad, ChunkCodec::None)
-        .unwrap()
-        .score_tag_warning
+    opts.write_rad(&rad).unwrap().score_tag_warning
 }
 
 #[test]
@@ -357,12 +356,12 @@ fn the_error_model_path_says_nothing_about_as() {
     let (sam, fasta) = write_seq_fixture(dir.path());
     let out = dir.path().join("em.out");
     std::fs::create_dir_all(&out).unwrap();
-    let mut opts = AlignQuantOptions::new(sam, out);
-    opts.lib_type = "IU".to_string();
-    opts.deterministic_error_model = true;
-    opts.transcripts = Some(fasta);
+    let mut opts = Opts::bam(&sam, &out);
+    opts.inf.lib_type = "IU".to_string();
+    opts.input.deterministic_error_model = true;
+    opts.set_transcripts(fasta);
     let rad = dir.path().join("em.rad");
-    let summary = write_alignment_rad(&opts, &rad, ChunkCodec::None).unwrap();
+    let summary = opts.write_rad(&rad).unwrap();
     assert!(summary.score_tag_warning.is_none());
 }
 
@@ -380,9 +379,9 @@ fn a_wrong_explicit_lib_type_is_diagnosed() {
     let out = dir.path().join("wrong");
     let rad = dir.path().join("wrong.rad");
     let mut opts = opts_for(&sam, &out);
-    opts.lib_type = "ISR".to_string();
-    write_alignment_rad(&opts, &rad, ChunkCodec::None).unwrap();
-    quantify_rad(&opts, &rad).unwrap();
+    opts.inf.lib_type = "ISR".to_string();
+    opts.write_rad(&rad).unwrap();
+    opts.quantify(&rad).unwrap();
     let meta = std::fs::read_to_string(out.join("aux_info").join("meta_info.json")).unwrap();
     assert!(
         meta.contains("library_type_mismatch"),
@@ -397,9 +396,9 @@ fn a_wrong_explicit_lib_type_is_diagnosed() {
     let out_ok = dir.path().join("right");
     let rad_ok = dir.path().join("right.rad");
     let mut opts_ok = opts_for(&sam, &out_ok);
-    opts_ok.lib_type = "ISF".to_string();
-    write_alignment_rad(&opts_ok, &rad_ok, ChunkCodec::None).unwrap();
-    quantify_rad(&opts_ok, &rad_ok).unwrap();
+    opts_ok.inf.lib_type = "ISF".to_string();
+    opts_ok.write_rad(&rad_ok).unwrap();
+    opts_ok.quantify(&rad_ok).unwrap();
     let meta_ok = std::fs::read_to_string(out_ok.join("aux_info").join("meta_info.json")).unwrap();
     assert!(
         !meta_ok.contains("library_type_mismatch"),
@@ -417,14 +416,16 @@ fn driver_diagnostics_reach_meta_on_the_alignment_path() {
     let sam = write_sam(dir.path());
     let out = dir.path().join("q");
     let mut opts = opts_for(&sam, &out);
-    opts.extra_diagnostics.push(salmon_core::Diagnostic::new(
-        "test_probe_diagnostic",
-        "warning",
-        "carried across from the driver".to_string(),
-    ));
+    opts.run
+        .extra_diagnostics
+        .push(salmon_core::Diagnostic::new(
+            "test_probe_diagnostic",
+            "warning",
+            "carried across from the driver".to_string(),
+        ));
     let rad = dir.path().join("q.rad");
-    write_alignment_rad(&opts, &rad, ChunkCodec::None).unwrap();
-    quantify_rad(&opts, &rad).unwrap();
+    opts.write_rad(&rad).unwrap();
+    opts.quantify(&rad).unwrap();
     let meta = std::fs::read_to_string(out.join("aux_info").join("meta_info.json")).unwrap();
     assert!(
         meta.contains("test_probe_diagnostic"),
@@ -472,10 +473,10 @@ fn discard_orphans_is_honoured_on_the_deterministic_path() {
         let out = dir.path().join(tag);
         std::fs::create_dir_all(&out).unwrap();
         let mut opts = opts_for(&sam, &out);
-        opts.discard_orphans = discard;
+        opts.inf.discard_orphans = discard;
         let rad = dir.path().join(format!("{tag}.rad"));
-        let summary = write_alignment_rad(&opts, &rad, ChunkCodec::None).unwrap();
-        quantify_rad(&opts, &rad).unwrap();
+        let summary = opts.write_rad(&rad).unwrap();
+        opts.quantify(&rad).unwrap();
         let mut counts = quant_counts(&out);
         counts.sort_by(|a, b| a.0.cmp(&b.0));
         (summary.num_mapped, counts)
@@ -555,14 +556,14 @@ fn no_single_frag_prob_changes_orphan_weighting_on_the_rad_path() {
     let sam = write_sam_contested_orphans(dir.path());
     let rad = dir.path().join("shared.rad");
     let base = opts_for(&sam, &dir.path().join("unused"));
-    write_alignment_rad(&base, &rad, ChunkCodec::None).unwrap();
+    base.write_rad(&rad).unwrap();
 
     let quant = |tag: &str, model: bool| -> Vec<(String, f64)> {
         let out = dir.path().join(tag);
         std::fs::create_dir_all(&out).unwrap();
         let mut opts = opts_for(&sam, &out);
-        opts.model_single_frag_prob = model;
-        quantify_rad(&opts, &rad).unwrap();
+        opts.inf.model_single_frag_prob = model;
+        opts.quantify(&rad).unwrap();
         let mut c = quant_counts(&out);
         c.sort_by(|a, b| a.0.cmp(&b.0));
         c
@@ -611,12 +612,12 @@ fn an_outward_library_maps_on_the_rad_path() {
     std::fs::create_dir_all(&out).unwrap();
     let rad = out.join("aln.rad");
     let mut opts = opts_for(&sam, &out);
-    opts.lib_type = "OU".to_string();
-    write_alignment_rad(&opts, &rad, ChunkCodec::None).unwrap();
-    assert_eq!(quantify_rad(&opts, &rad).unwrap().num_mapped, 200);
+    opts.inf.lib_type = "OU".to_string();
+    opts.write_rad(&rad).unwrap();
+    assert_eq!(opts.quantify(&rad).unwrap().num_mapped, 200);
     // `--hardFilter` judges strand the same way, or no placement sets its bar.
-    opts.hard_filter = true;
-    assert_eq!(quantify_rad(&opts, &rad).unwrap().num_mapped, 200);
+    opts.inf.hard_filter = true;
+    assert_eq!(opts.quantify(&rad).unwrap().num_mapped, 200);
 }
 
 /// `--hardFilter` keeps a fragment's best placements. A wrong-strand placement
@@ -659,10 +660,10 @@ fn hard_filter_ignores_the_score_of_a_wrong_strand_placement() {
     std::fs::create_dir_all(&out).unwrap();
     let rad = out.join("aln.rad");
     let mut opts = opts_for(&sam, &out);
-    opts.lib_type = "ISF".to_string();
-    opts.hard_filter = true;
-    write_alignment_rad(&opts, &rad, ChunkCodec::None).unwrap();
-    let res = quantify_rad(&opts, &rad).unwrap();
+    opts.inf.lib_type = "ISF".to_string();
+    opts.inf.hard_filter = true;
+    opts.write_rad(&rad).unwrap();
+    let res = opts.quantify(&rad).unwrap();
     let counts = quant_counts(&out);
     let get = |n: &str| counts.iter().find(|(x, _)| x == n).unwrap().1;
     assert_eq!(res.num_mapped, 1000);
@@ -685,9 +686,9 @@ fn quant_records(dir: &Path, lib: &str, body: &str) -> (f64, f64, u64) {
     std::fs::create_dir_all(&out).unwrap();
     let rad = out.join("aln.rad");
     let mut opts = opts_for(&sam, &out);
-    opts.lib_type = lib.to_string();
-    write_alignment_rad(&opts, &rad, ChunkCodec::None).unwrap();
-    let res = quantify_rad(&opts, &rad).unwrap();
+    opts.inf.lib_type = lib.to_string();
+    opts.write_rad(&rad).unwrap();
+    let res = opts.quantify(&rad).unwrap();
     let counts = quant_counts(&out);
     let get = |n: &str| counts.iter().find(|(x, _)| x == n).unwrap().1;
     (get("txA"), get("txB"), res.num_mapped)
@@ -767,9 +768,9 @@ fn auto_detects_strand_of_a_single_end_bam() {
         std::fs::create_dir_all(&out).unwrap();
         let rad = out.join("aln.rad");
         let mut opts = opts_for(&sam, &out);
-        opts.lib_type = lib.to_string();
-        write_alignment_rad(&opts, &rad, ChunkCodec::None).unwrap();
-        let res = quantify_rad(&opts, &rad).unwrap();
+        opts.inf.lib_type = lib.to_string();
+        opts.write_rad(&rad).unwrap();
+        let res = opts.quantify(&rad).unwrap();
         (res.num_mapped, quant_counts(&out), meta_info(&out))
     };
 
@@ -795,10 +796,10 @@ fn discard_orphans_keeps_a_single_end_bam_under_auto() {
     std::fs::create_dir_all(&out).unwrap();
     let rad = out.join("aln.rad");
     let mut opts = opts_for(&sam, &out);
-    opts.lib_type = "A".to_string();
-    opts.discard_orphans = true;
-    write_alignment_rad(&opts, &rad, ChunkCodec::None).unwrap();
-    let res = quantify_rad(&opts, &rad).unwrap();
+    opts.inf.lib_type = "A".to_string();
+    opts.inf.discard_orphans = true;
+    opts.write_rad(&rad).unwrap();
+    let res = opts.quantify(&rad).unwrap();
     assert_eq!(res.num_mapped, 300);
 }
 
@@ -840,21 +841,13 @@ fn auto_detects_strand_of_a_single_end_genome_bam() {
         bam: sam.clone(),
         annotation: gtf,
         genome_fasta: None,
-        lib_type: "A".to_string(),
         junc_miss_discount: None,
-        bias: false,
-        needs_ref_seqs: false,
-        fld_mean: 250.0,
-        fld_sd: 25.0,
-        fld_max: 1000,
-        bias_seed_em_iters: 0,
-        em: Default::default(),
         rad_codec: ChunkCodec::None,
     };
-    salmon_align::project_genome_bam_to_rad(&gp, &rad).unwrap();
     let mut opts = opts_for(&sam, &out);
-    opts.lib_type = "A".to_string();
-    let res = quantify_rad(&opts, &rad).unwrap();
+    opts.inf.lib_type = "A".to_string();
+    salmon_align::project_genome_bam_to_rad(&gp, &opts.inf, &rad).unwrap();
+    let res = opts.quantify(&rad).unwrap();
     assert_eq!(res.num_mapped, 200);
     assert_eq!(meta_info(&out)["detected_library_type"], "SF");
 }
@@ -910,13 +903,13 @@ fn a_secondary_without_bases_is_scored_from_its_primary() {
     drop(f);
 
     let out = dir.path().join("q");
-    let mut opts = AlignQuantOptions::new(sam, out.clone());
-    opts.lib_type = "U".to_string();
-    opts.deterministic_error_model = true;
-    opts.transcripts = Some(fasta);
+    let mut opts = Opts::bam(&sam, &out);
+    opts.inf.lib_type = "U".to_string();
+    opts.input.deterministic_error_model = true;
+    opts.set_transcripts(fasta);
     let rad = dir.path().join("a.rad");
-    write_alignment_rad(&opts, &rad, ChunkCodec::None).unwrap();
-    quantify_rad(&opts, &rad).unwrap();
+    opts.write_rad(&rad).unwrap();
+    opts.quantify(&rad).unwrap();
     let counts = quant_counts(&out);
     assert!(
         counts[0].1 > counts[1].1,
@@ -941,8 +934,8 @@ fn only_mate_suffixes_are_stripped_from_read_names() {
     std::fs::create_dir_all(&out).unwrap();
     let rad = out.join("aln.rad");
     let mut opts = opts_for(&sam, &out);
-    opts.lib_type = "U".to_string();
-    let summary = write_alignment_rad(&opts, &rad, ChunkCodec::None).unwrap();
+    opts.inf.lib_type = "U".to_string();
+    let summary = opts.write_rad(&rad).unwrap();
     // r/a and r/b are two fragments; s/1 and s/2 are the mates of one.
     assert_eq!(summary.num_processed, 3);
 }
@@ -991,13 +984,13 @@ fn a_placement_on_a_reference_missing_from_t_does_not_win() {
     drop(f);
 
     let out = dir.path().join("q");
-    let mut opts = AlignQuantOptions::new(sam.clone(), out.clone());
-    opts.lib_type = "U".to_string();
-    opts.deterministic_error_model = true;
-    opts.transcripts = Some(fasta.clone());
+    let mut opts = Opts::bam(&sam, &out);
+    opts.inf.lib_type = "U".to_string();
+    opts.input.deterministic_error_model = true;
+    opts.set_transcripts(fasta.clone());
     let rad = dir.path().join("a.rad");
-    write_alignment_rad(&opts, &rad, ChunkCodec::None).unwrap();
-    quantify_rad(&opts, &rad).unwrap();
+    opts.write_rad(&rad).unwrap();
+    opts.quantify(&rad).unwrap();
     let counts = quant_counts(&out);
     assert!(
         counts[1].1 <= counts[0].1 + 1.0,
@@ -1047,11 +1040,11 @@ fn gc_bias_ignores_fragments_on_a_reference_missing_from_t() {
         let out = dir.path().join(tag);
         std::fs::create_dir_all(&out).unwrap();
         let mut opts = opts_for(&sam, &out);
-        opts.gc_bias = true;
-        opts.transcripts = Some(fasta.clone());
+        opts.inf.gc_bias = true;
+        opts.set_transcripts(fasta.clone());
         let rad = out.join("aln.rad");
-        write_alignment_rad(&opts, &rad, ChunkCodec::None).unwrap();
-        quantify_rad(&opts, &rad).unwrap().bias_dump.obs_gc
+        opts.write_rad(&rad).unwrap();
+        opts.quantify(&rad).unwrap().bias_dump.obs_gc
     };
     let with_b = obs_gc(write("ab.sam", true), "ab");
     let only_a = obs_gc(write("a.sam", false), "a");
@@ -1103,18 +1096,14 @@ fn genome_projection_gives_no_sequence_to_a_transcript_with_a_missing_exon() {
         bam: sam,
         annotation: gtf,
         genome_fasta: Some(genome),
-        lib_type: "U".to_string(),
         junc_miss_discount: None,
-        bias: true,
-        needs_ref_seqs: true,
-        fld_mean: 250.0,
-        fld_sd: 25.0,
-        fld_max: 1000,
-        bias_seed_em_iters: 0,
-        em: Default::default(),
         rad_codec: ChunkCodec::None,
     };
-    let art = salmon_align::project_genome_bam_to_rad(&gp, &dir.path().join("g.rad")).unwrap();
+    // GC bias: the request that makes projection reconstruct sequences.
+    let mut inf = salmon_align::InferenceOptions::new("U");
+    inf.gc_bias = true;
+    let art =
+        salmon_align::project_genome_bam_to_rad(&gp, &inf, &dir.path().join("g.rad")).unwrap();
     let seqs = art.ref_seqs.expect("bias asks for sequences");
     let seq_of = |name: &str| seqs[art.names.iter().position(|n| n == name).unwrap()].len();
     assert_eq!(

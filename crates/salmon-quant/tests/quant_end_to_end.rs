@@ -16,30 +16,35 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use salmon_index::{build, IndexBuildOptions};
-use salmon_quant::{map_to_rad, QuantOptions};
+use salmon_quant::{map_to_rad, InferenceOptions, MapOptions};
 
 /// The reads-mode pipeline as the CLI runs it: map to an intermediate RAD
-/// (`map_to_rad`), then quantify the RAD (`quantify_rad`).
-fn quantify_two_phase(opts: &QuantOptions) -> anyhow::Result<salmon_align::AlignQuantResult> {
-    let rad = opts
-        .write_rad
-        .clone()
-        .unwrap_or_else(|| opts.output_dir.join("intermediate_mappings.rad"));
+/// (`map_to_rad`), then quantify the RAD (`quantify_rad`) with the same
+/// inference options.
+fn quantify_two_phase(
+    opts: &MapOptions,
+    inf: &InferenceOptions,
+) -> anyhow::Result<salmon_align::AlignQuantResult> {
+    quantify_two_phase_at(
+        opts,
+        inf,
+        &opts.output_dir.join("intermediate_mappings.rad"),
+    )
+}
+
+/// [`quantify_two_phase`] with the RAD at an explicit path (`--writeRad`).
+fn quantify_two_phase_at(
+    opts: &MapOptions,
+    inf: &InferenceOptions,
+    rad: &Path,
+) -> anyhow::Result<salmon_align::AlignQuantResult> {
     std::fs::create_dir_all(&opts.output_dir)?;
-    map_to_rad(opts, &rad)?;
-    let mut q = salmon_align::AlignQuantOptions::new(rad.clone(), opts.output_dir.clone());
-    q.lib_type = opts.lib_type.clone();
-    q.em = opts.em.clone();
-    q.range_factorization_bins = opts.range_factorization_bins;
-    q.incompat_prior = opts.incompat_prior;
-    q.score_exp = opts.map_config.score.score_exp;
-    q.hard_filter = opts.map_config.score.hard_filter;
-    q.fld_mean = opts.fld_mean;
-    q.fld_sd = opts.fld_sd;
-    q.fld_max = opts.fld_max;
-    q.model_single_frag_prob = opts.model_single_frag_prob;
-    q.preserve_cmd_info = true;
-    salmon_align::quantify_rad(&q, &rad)
+    map_to_rad(opts, inf, rad)?;
+    let run = salmon_align::QuantRun::new(
+        salmon_align::RunInput::Reads(opts.invocation()),
+        opts.output_dir.clone(),
+    );
+    salmon_align::quantify_rad(inf, &run, rad)
 }
 
 const READ_LEN: usize = 75;
@@ -175,13 +180,13 @@ fn selective_alignment_quantification_tracks_truth() {
     build(&bopts).expect("build index");
 
     let out = tmp.path().join("quant");
-    let mut opts = QuantOptions::new(idx_dir, out.clone());
+    let mut opts = MapOptions::new(idx_dir, out.clone());
     opts.mates1 = vec![r1];
     opts.mates2 = vec![r2];
-    opts.lib_type = "IU".to_string();
+    let inf = InferenceOptions::new("IU");
     opts.num_threads = 1;
 
-    let res = quantify_two_phase(&opts).expect("quantify");
+    let res = quantify_two_phase(&opts, &inf).expect("quantify");
 
     let total_truth: u64 = truth.values().sum();
     assert!(
@@ -264,12 +269,12 @@ fn stranded_num_mapped_matches_quantified_mass() {
 
     // Compatible stranded type: reads map and mass is conserved.
     let out_isf = tmp.path().join("quant_isf");
-    let mut opts = QuantOptions::new(idx_dir.clone(), out_isf);
+    let mut opts = MapOptions::new(idx_dir.clone(), out_isf);
     opts.mates1 = vec![r1.clone()];
     opts.mates2 = vec![r2.clone()];
-    opts.lib_type = "ISF".to_string();
+    let inf = InferenceOptions::new("ISF");
     opts.num_threads = 1;
-    let res_isf = quantify_two_phase(&opts).expect("quantify ISF");
+    let res_isf = quantify_two_phase(&opts, &inf).expect("quantify ISF");
     assert!(
         res_isf.num_mapped as f64 >= 0.9 * total_truth as f64,
         "ISF: only {} / {} fragments mapped",
@@ -282,12 +287,12 @@ fn stranded_num_mapped_matches_quantified_mass() {
     // dropped. The mapped count must reflect post-filter assignment (~0), and mass
     // conservation must still hold.
     let out_isr = tmp.path().join("quant_isr");
-    let mut opts = QuantOptions::new(idx_dir, out_isr);
+    let mut opts = MapOptions::new(idx_dir, out_isr);
     opts.mates1 = vec![r1];
     opts.mates2 = vec![r2];
-    opts.lib_type = "ISR".to_string();
+    let inf = InferenceOptions::new("ISR");
     opts.num_threads = 1;
-    let res_isr = quantify_two_phase(&opts).expect("quantify ISR");
+    let res_isr = quantify_two_phase(&opts, &inf).expect("quantify ISR");
     assert!(
         (res_isr.num_mapped as f64) < 0.1 * total_truth as f64,
         "ISR: strand-incompatible fragments counted as mapped: num_mapped={} of {}",
@@ -328,12 +333,12 @@ fn stranded_lib_format_counts_report_incompatible_fragments() {
     let u64_field = |v: &serde_json::Value, k: &str| v[k].as_u64().unwrap();
 
     let quant = |lib_type: &str, out: PathBuf| {
-        let mut opts = QuantOptions::new(idx_dir.clone(), out);
+        let mut opts = MapOptions::new(idx_dir.clone(), out);
         opts.mates1 = vec![r1.clone()];
         opts.mates2 = vec![r2.clone()];
-        opts.lib_type = lib_type.to_string();
+        let inf = InferenceOptions::new(lib_type);
         opts.num_threads = 1;
-        quantify_two_phase(&opts).unwrap_or_else(|e| panic!("quantify {lib_type}: {e}"))
+        quantify_two_phase(&opts, &inf).unwrap_or_else(|e| panic!("quantify {lib_type}: {e}"))
     };
 
     // Matching stranded type: essentially every mapped fragment is compatible.
@@ -453,13 +458,14 @@ fn sketch_lib_format_counts_report_dropped_wrong_strand_fragments() {
     build(&bopts).expect("build index");
 
     let quant = |lib_type: &str, out: PathBuf| {
-        let mut opts = QuantOptions::new(idx_dir.clone(), out);
+        let mut opts = MapOptions::new(idx_dir.clone(), out);
         opts.mates1 = vec![r1.clone()];
         opts.mates2 = vec![r2.clone()];
-        opts.lib_type = lib_type.to_string();
+        let inf = InferenceOptions::new(lib_type);
         opts.sketch = true;
         opts.num_threads = 1;
-        quantify_two_phase(&opts).unwrap_or_else(|e| panic!("sketch quantify {lib_type}: {e}"))
+        quantify_two_phase(&opts, &inf)
+            .unwrap_or_else(|e| panic!("sketch quantify {lib_type}: {e}"))
     };
     let lib_counts = |dir: &Path| -> serde_json::Value {
         let s = std::fs::read_to_string(dir.join("lib_format_counts.json")).unwrap();
@@ -562,13 +568,13 @@ fn deterministic_mapping_pass_reports_incompatible_fragments() {
     // Phase 1 of `--deterministic`, as the CLI configures it: map, write the RAD,
     // skip quantification. Reads are inward FR, so `ISR` is the wrong strand.
     let out = tmp.path().join("quant_det");
-    let mut opts = QuantOptions::new(idx_dir, out.clone());
+    let mut opts = MapOptions::new(idx_dir, out.clone());
     opts.mates1 = vec![r1];
     opts.mates2 = vec![r2];
-    opts.lib_type = "ISR".to_string();
+    let inf = InferenceOptions::new("ISR");
     opts.num_threads = 1;
     std::fs::create_dir_all(&out).unwrap();
-    map_to_rad(&opts, &out.join("intermediate_mappings.rad")).expect("mapping pass");
+    map_to_rad(&opts, &inf, &out.join("intermediate_mappings.rad")).expect("mapping pass");
 
     let s = std::fs::read_to_string(out.join("lib_format_counts.json")).unwrap();
     let v: serde_json::Value = serde_json::from_str(&s).unwrap();
@@ -656,15 +662,14 @@ fn writes_rad_output_readable_and_complete() {
         let tag = if sketch { "sketch" } else { "sa" };
         let out = tmp.path().join(format!("quant_rad_{tag}"));
         let rad_path = tmp.path().join(format!("maps_{tag}.rad"));
-        let mut opts = QuantOptions::new(idx_dir.clone(), out);
+        let mut opts = MapOptions::new(idx_dir.clone(), out);
         opts.mates1 = vec![r1.clone()];
         opts.mates2 = vec![r2.clone()];
-        opts.lib_type = "IU".to_string();
+        let inf = InferenceOptions::new("IU");
         opts.num_threads = 4; // exercise the concurrent writer
         opts.sketch = sketch;
-        opts.write_rad = Some(rad_path.clone());
 
-        let res = quantify_two_phase(&opts).expect("quantify with --writeRad");
+        let res = quantify_two_phase_at(&opts, &inf, &rad_path).expect("quantify with --writeRad");
         let (profile, ref_names, recs) = read_rad(&rad_path);
 
         assert_eq!(profile, expected_profile, "{tag}: profile detection");
@@ -750,22 +755,22 @@ fn quant_to_sam_and_bam(
     build_opts.threads = 1;
     build(&build_opts).expect("build index");
 
-    let quant = |out: &str, set: &dyn Fn(&mut QuantOptions)| {
-        let mut opts = QuantOptions::new(index.clone(), tmp.join(out));
+    let quant = |out: &str, set: &dyn Fn(&mut MapOptions)| {
+        let mut opts = MapOptions::new(index.clone(), tmp.join(out));
         opts.mates1 = vec![r1.clone()];
         opts.mates2 = vec![r2.clone()];
-        opts.lib_type = "IU".into();
+        let inf = InferenceOptions::new("IU");
         opts.num_threads = threads;
         set(&mut opts);
-        quantify_two_phase(&opts).unwrap_or_else(|e| panic!("{out} quantification: {e}"));
+        quantify_two_phase(&opts, &inf).unwrap_or_else(|e| panic!("{out} quantification: {e}"));
     };
 
     let sam_path = tmp.join("mappings.sam");
-    quant("quant_sam", &|o: &mut QuantOptions| {
+    quant("quant_sam", &|o: &mut MapOptions| {
         o.write_mappings = Some(sam_path.clone())
     });
     let bam_path = tmp.join("mappings.bam");
-    quant("quant_bam", &|o: &mut QuantOptions| {
+    quant("quant_bam", &|o: &mut MapOptions| {
         o.write_bam = Some(bam_path.clone())
     });
 
@@ -863,13 +868,13 @@ fn bam_content_is_independent_of_thread_count() {
         build(&build_opts).expect("build index");
 
         let bam_path = tmp.path().join("mappings.bam");
-        let mut opts = QuantOptions::new(index, tmp.path().join("quant"));
+        let mut opts = MapOptions::new(index, tmp.path().join("quant"));
         opts.mates1 = vec![r1];
         opts.mates2 = vec![r2];
-        opts.lib_type = "IU".into();
+        let inf = InferenceOptions::new("IU");
         opts.num_threads = threads;
         opts.write_bam = Some(bam_path.clone());
-        quantify_two_phase(&opts).expect("BAM-output quantification");
+        quantify_two_phase(&opts, &inf).expect("BAM-output quantification");
 
         let (_, mut records) = read_bam_records(&bam_path);
         records.sort_by_key(record_sort_key);
@@ -922,14 +927,14 @@ fn bam_write_failure_is_reported() {
     build_opts.threads = 1;
     build(&build_opts).expect("build index");
 
-    let mut opts = QuantOptions::new(index, tmp.path().join("quant"));
+    let mut opts = MapOptions::new(index, tmp.path().join("quant"));
     opts.mates1 = vec![r1];
     opts.mates2 = vec![r2];
-    opts.lib_type = "IU".into();
+    let inf = InferenceOptions::new("IU");
     opts.num_threads = 2;
     opts.write_bam = Some(PathBuf::from("/dev/full"));
 
-    let error = quantify_two_phase(&opts).expect_err("writing to /dev/full must fail");
+    let error = quantify_two_phase(&opts, &inf).expect_err("writing to /dev/full must fail");
     let chain = format!("{error:#}");
     assert!(
         chain.contains("No space left on device"),
@@ -941,10 +946,11 @@ fn bam_write_failure_is_reported() {
 /// Asking for both formats is a usage error, caught rather than half-honoured.
 fn sam_and_bam_outputs_are_mutually_exclusive() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut opts = QuantOptions::new(tmp.path().join("idx"), tmp.path().join("quant"));
+    let mut opts = MapOptions::new(tmp.path().join("idx"), tmp.path().join("quant"));
     opts.write_mappings = Some(tmp.path().join("mappings.sam"));
     opts.write_bam = Some(tmp.path().join("mappings.bam"));
-    let error = quantify_two_phase(&opts).unwrap_err().to_string();
+    let inf = InferenceOptions::new("A");
+    let error = quantify_two_phase(&opts, &inf).unwrap_err().to_string();
     assert!(error.contains("mutually exclusive"), "{error}");
 }
 
@@ -961,14 +967,14 @@ fn pseudoalignment_quantification_tracks_truth() {
     build(&bopts).expect("build index");
 
     let out = tmp.path().join("quant_sketch");
-    let mut opts = QuantOptions::new(idx_dir, out);
+    let mut opts = MapOptions::new(idx_dir, out);
     opts.mates1 = vec![r1];
     opts.mates2 = vec![r2];
-    opts.lib_type = "IU".to_string();
+    let inf = InferenceOptions::new("IU");
     opts.num_threads = 1;
     opts.sketch = true; // pseudoalignment-only
 
-    let res = quantify_two_phase(&opts).expect("quantify (sketch)");
+    let res = quantify_two_phase(&opts, &inf).expect("quantify (sketch)");
     let total_truth: u64 = truth.values().sum();
     assert!(
         res.num_mapped as f64 >= 0.9 * total_truth as f64,
@@ -1052,16 +1058,17 @@ fn mates_orphaning_to_different_transcripts_are_one_orphan_fragment() {
     build(&bopts).expect("build index");
 
     let out = dir.join("quant");
-    let mut opts = QuantOptions::new(idx_dir, out.clone());
+    let mut opts = MapOptions::new(idx_dir, out.clone());
     opts.mates1 = vec![r1p];
     opts.mates2 = vec![r2p];
-    opts.lib_type = "IU".to_string();
+    let inf = InferenceOptions::new("IU");
     opts.num_threads = 1;
     opts.write_unmapped_names = true;
 
     // The assertion fires during `record`, so reaching a result at all is the
     // regression check in a debug build.
-    let res = quantify_two_phase(&opts).expect("quantify must not abort on mixed-orphan fragments");
+    let res =
+        quantify_two_phase(&opts, &inf).expect("quantify must not abort on mixed-orphan fragments");
 
     // Both mates placed, never as a pair: `--writeUnmappedNames` lists every
     // fragment as `m12`, not as `m1` or `m2` after whichever mapping sorts first.
@@ -1138,13 +1145,13 @@ fn write_unmapped_names_lists_exactly_the_unmapped_fragments() {
     build(&bopts).expect("build index");
 
     let out = dir.join("quant");
-    let mut opts = QuantOptions::new(idx_dir, out.clone());
+    let mut opts = MapOptions::new(idx_dir, out.clone());
     opts.mates1 = vec![r1f];
     opts.mates2 = vec![r2f];
-    opts.lib_type = "IU".to_string();
+    let inf = InferenceOptions::new("IU");
     opts.num_threads = 2;
     opts.write_unmapped_names = true;
-    quantify_two_phase(&opts).expect("quantify");
+    quantify_two_phase(&opts, &inf).expect("quantify");
 
     let txt = std::fs::read_to_string(out.join("aux_info").join("unmapped_names.txt"))
         .expect("unmapped_names.txt must exist");
@@ -1279,18 +1286,18 @@ fn write_unmapped_names_reports_decoy_and_orphan_status() {
     // Lines by (group, status), and `num_decoy_fragments` from meta_info.json.
     let run = |name: &str, paired: bool| {
         let out = dir.join(name);
-        let mut opts = QuantOptions::new(idx_dir.clone(), out.clone());
-        if paired {
+        let mut opts = MapOptions::new(idx_dir.clone(), out.clone());
+        let inf = if paired {
             opts.mates1 = vec![r1p.clone()];
             opts.mates2 = vec![r2p.clone()];
-            opts.lib_type = "IU".to_string();
+            InferenceOptions::new("IU")
         } else {
             opts.unmated = vec![r1p.clone()];
-            opts.lib_type = "U".to_string();
-        }
+            InferenceOptions::new("U")
+        };
         opts.num_threads = 2;
         opts.write_unmapped_names = true;
-        quantify_two_phase(&opts).expect("quantify");
+        quantify_two_phase(&opts, &inf).expect("quantify");
         let txt = std::fs::read_to_string(out.join("aux_info").join("unmapped_names.txt")).unwrap();
         let mut tally: std::collections::BTreeMap<(String, String), usize> = Default::default();
         for l in txt.lines() {
@@ -1359,13 +1366,13 @@ fn pseudoalignment_strand_filter_respects_library_type() {
     build(&bopts).expect("build index");
 
     let quant = |lib_type: &str, out: PathBuf| {
-        let mut opts = QuantOptions::new(idx_dir.clone(), out);
+        let mut opts = MapOptions::new(idx_dir.clone(), out);
         opts.mates1 = vec![r1.clone()];
         opts.mates2 = vec![r2.clone()];
-        opts.lib_type = lib_type.to_string();
+        let inf = InferenceOptions::new(lib_type);
         opts.sketch = true;
         opts.num_threads = 1;
-        quantify_two_phase(&opts).unwrap_or_else(|e| panic!("quantify {lib_type}: {e}"))
+        quantify_two_phase(&opts, &inf).unwrap_or_else(|e| panic!("quantify {lib_type}: {e}"))
     };
 
     // Matching stranded type: everything maps, mass conserved.
@@ -1474,13 +1481,13 @@ fn recovered_pairs_are_strand_judged() {
     build(&bopts).expect("build index");
 
     let quant = |lib_type: &str, recover: bool, out: PathBuf| {
-        let mut opts = QuantOptions::new(idx_dir.clone(), out);
+        let mut opts = MapOptions::new(idx_dir.clone(), out);
         opts.mates1 = vec![r1.clone()];
         opts.mates2 = vec![r2_bad.clone()];
-        opts.lib_type = lib_type.to_string();
+        let inf = InferenceOptions::new(lib_type);
         opts.num_threads = 1;
         opts.map_config.recover_orphans = recover;
-        quantify_two_phase(&opts).unwrap_or_else(|e| panic!("quantify {lib_type}: {e}"))
+        quantify_two_phase(&opts, &inf).unwrap_or_else(|e| panic!("quantify {lib_type}: {e}"))
     };
 
     // Without rescue, the corrupted mates orphan; with it, pairs are recovered

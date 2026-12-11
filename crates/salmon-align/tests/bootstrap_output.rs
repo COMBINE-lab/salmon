@@ -5,7 +5,8 @@
 //! mass (sums to the number of quantified fragments).
 
 use flate2::read::GzDecoder;
-use salmon_align::AlignQuantOptions;
+mod common;
+use common::Opts;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -13,12 +14,12 @@ use std::path::{Path, PathBuf};
 /// some uniquely mapping and some ambiguous (aligning to both transcripts) so
 /// the bootstrap actually has reassignment to resample over.
 /// The alignment-mode pipeline: BAM/SAM to an intermediate RAD, then quantify it.
-fn quantify_two_phase(opts: &AlignQuantOptions) -> anyhow::Result<salmon_align::AlignQuantResult> {
+fn quantify_two_phase(opts: &Opts) -> anyhow::Result<salmon_align::AlignQuantResult> {
     let mut opts = opts.clone();
-    opts.input_is_alignments = true;
-    let rad = opts.output_dir.with_extension("rad");
-    salmon_align::write_alignment_rad(&opts, &rad, salmon_rad::ChunkCodec::None)?;
-    salmon_align::quantify_rad(&opts, &rad)
+    opts.as_alignments();
+    let rad = opts.run.output_dir.with_extension("rad");
+    opts.write_rad(&rad)?;
+    opts.quantify(&rad)
 }
 
 fn write_sam(dir: &Path) -> PathBuf {
@@ -55,11 +56,10 @@ fn write_sam(dir: &Path) -> PathBuf {
     path
 }
 
-fn run(sam: &Path, out: &Path, configure: impl FnOnce(&mut AlignQuantOptions)) {
-    let mut opts = AlignQuantOptions::new(sam.to_path_buf(), out.to_path_buf());
-    opts.lib_type = "IU".to_string();
-    opts.transcripts = None; // lengths from @SQ; no error model / bias
-    opts.no_error_model = true;
+fn run(sam: &Path, out: &Path, configure: impl FnOnce(&mut Opts)) {
+    let mut opts = Opts::bam(sam, out);
+    opts.inf.lib_type = "IU".to_string();
+    opts.input.no_error_model = true;
     configure(&mut opts);
     quantify_two_phase(&opts).expect("alignment quantification");
 }
@@ -123,7 +123,7 @@ fn align_bootstrap_output_aligns_with_quant_and_conserves_mass() {
     let tmp = tempfile::tempdir().unwrap();
     let sam = write_sam(tmp.path());
     let out = tmp.path().join("boot");
-    run(&sam, &out, |o| o.num_bootstraps = 16);
+    run(&sam, &out, |o| o.inf.num_bootstraps = 16);
     check(&out, 16);
 }
 
@@ -135,8 +135,8 @@ fn align_gibbs_output_aligns_with_quant_and_conserves_mass() {
     let sam = write_sam(tmp.path());
     let out = tmp.path().join("gibbs");
     run(&sam, &out, |o| {
-        o.num_gibbs_samples = 16;
-        o.thinning_factor = 8;
+        o.inf.num_gibbs_samples = 16;
+        o.inf.thinning_factor = 8;
     });
     check(&out, 16);
 }

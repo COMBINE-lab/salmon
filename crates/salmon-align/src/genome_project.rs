@@ -61,7 +61,11 @@ use crate::{coordinate_sorted_unusable, open_alignment_input};
 const CHUNK_FLUSH_BYTES: usize = 64 * 1024;
 const MINIBATCH: usize = 1000;
 
-/// Options for the genome→transcriptome projection pass.
+/// A genome BAM plus an annotation as the source of fragments (`salmon quant
+/// -a <genome.bam> --annotation <gtf>`): what the genome→transcriptome
+/// projection pass reads. The library type, fragment-length prior, bias
+/// requests and seed-EM options come from the run's
+/// [`InferenceOptions`](crate::InferenceOptions), like every other driver's.
 pub struct GenomeProjectOptions {
     /// name-collated genome BAM (spliced alignments)
     pub bam: PathBuf,
@@ -69,19 +73,9 @@ pub struct GenomeProjectOptions {
     pub annotation: PathBuf,
     /// genome FASTA, required only to reconstruct transcript sequences for bias
     pub genome_fasta: Option<PathBuf>,
-    /// salmon library type string (resolved against the FLD-detected format)
-    pub lib_type: String,
+    /// `--juncMissDiscount`
     pub junc_miss_discount: Option<f64>,
-    /// any of seq/GC/positional bias requested (drives the rough EM)
-    pub bias: bool,
-    /// seq or GC bias requested: the only models that read transcript
-    /// sequences, so the only reason to reconstruct them from the genome
-    pub needs_ref_seqs: bool,
-    pub fld_mean: f64,
-    pub fld_sd: f64,
-    pub fld_max: usize,
-    pub bias_seed_em_iters: u32,
-    pub em: salmon_infer::EmOptions,
+    /// chunk compression codec for the projected RAD
     pub rad_codec: ChunkCodec,
 }
 
@@ -98,6 +92,7 @@ pub struct ProjectionArtifacts {
 /// Project a genome BAM into a fully-baked salmon RAD at `rad_path`.
 pub fn project_genome_bam_to_rad(
     opts: &GenomeProjectOptions,
+    inf: &crate::InferenceOptions,
     rad_path: &Path,
 ) -> Result<ProjectionArtifacts> {
     let (header, mut records) = open_alignment_input(&opts.bam)?;
@@ -133,7 +128,9 @@ pub fn project_genome_bam_to_rad(
 
     // Transcript sequences for seq/GC bias: reconstruct from the genome.
     // Positional bias needs only the lengths, which the annotation gives.
-    let ref_seqs = if opts.needs_ref_seqs {
+    // Only seq and GC bias read transcript sequences, so they are the only
+    // reason to reconstruct them from the genome.
+    let ref_seqs = if inf.seq_bias || inf.gc_bias {
         let gfa = opts.genome_fasta.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
                 "--seqBias/--gcBias in genome-projection mode need --genome <FASTA> to reconstruct \
@@ -147,7 +144,7 @@ pub fn project_genome_bam_to_rad(
         None
     };
 
-    let is_paired = crate::rad_library_is_paired(&mut records, &opts.lib_type);
+    let is_paired = crate::rad_library_is_paired(&mut records, &inf.lib_type);
     let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut writer = RadOutputWriter::create(
         rad_path,
@@ -155,7 +152,7 @@ pub fn project_genome_bam_to_rad(
         &lengths,
         is_paired,
         RadProfile::SelectiveAlignment,
-        opts.fld_max + 1,
+        inf.fld_max + 1,
         opts.rad_codec,
         // Fragments came from an external aligner, and there is no salmon index
         // behind them; a reader reads the absent index as "unknown".
@@ -175,8 +172,9 @@ pub fn project_genome_bam_to_rad(
         cfg.junc_miss_discount = d;
     }
 
-    let fld = DiscreteFld::new(opts.fld_max);
-    let naive = opts.bias.then(NaiveEqBuilder::new);
+    let fld = DiscreteFld::new(inf.fld_max);
+    // any of seq/GC/positional bias requested drives the rough seed EM
+    let naive = inf.any_bias().then(NaiveEqBuilder::new);
 
     // Transcript strand per bramble tid (tid order == `txs` order; `build_g2t`
     // assigns ids in that order), for the genomic->transcript orientation flip.
@@ -198,16 +196,16 @@ pub fn project_genome_bam_to_rad(
     })?;
 
     // ---- single-pass bake -------------------------------------------------
-    let (frag_dist, det_fmt) = fld.finish(opts.fld_mean, opts.fld_sd);
+    let (frag_dist, det_fmt) = fld.finish(inf.fld_mean, inf.fld_sd);
     writer.set_frag_length_dist(frag_dist.log_pmf());
-    let expected_format = match opts.lib_type.as_str() {
+    let expected_format = match inf.lib_type.as_str() {
         "A" => None,
         s => LibraryFormat::parse(s).ok(),
     };
     // The `-l A` caveat belongs to alignment *input*, not to the estimator
     // reading it: this path detects via the FLD pass, so it owes the same
     // warning every alignment-input producer gives (#1140, audit C12).
-    if LibraryFormat::is_auto(&opts.lib_type) {
+    if LibraryFormat::is_auto(&inf.lib_type) {
         crate::warn_auto_detect_from_alignments();
     }
     // Tag bake: detected wins, matching the reads-mode writer, so an explicit
@@ -225,9 +223,9 @@ pub fn project_genome_bam_to_rad(
             .collect();
         let mut collapsed = nb.finish(resolved_fmt);
         collapsed.update_eff_lengths(&eff_lengths);
-        let mut ro = opts.em.clone();
-        ro.min_iter = opts.bias_seed_em_iters;
-        ro.max_iter = opts.bias_seed_em_iters;
+        let mut ro = inf.em.clone();
+        ro.min_iter = inf.bias_seed_em_iters;
+        ro.max_iter = inf.bias_seed_em_iters;
         ro.min_alpha = 0.0;
         let em = salmon_infer::optimize(
             &collapsed,

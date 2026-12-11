@@ -38,15 +38,19 @@
 mod bam_rad;
 mod error_model;
 mod genome_project;
+mod options;
 mod rad;
 
 pub use bam_rad::{write_alignment_rad, AlignRadSummary};
 pub use genome_project::{project_genome_bam_to_rad, GenomeProjectOptions, ProjectionArtifacts};
+pub use options::{
+    BamInput, ExplicitFldArgs, FldPolicy, InferenceOptions, QuantRun, ReadsInvocation, RunInput,
+};
 pub use rad::quantify_rad;
 
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use noodles_bam as bam;
@@ -59,301 +63,10 @@ use serde::Serialize;
 
 use error_model::AlnOp;
 use salmon_core::{LibraryFormat, MateStatus, ReadOrientation, ReadStrandedness, ReadType};
-use salmon_infer::EmOptions;
 use salmon_model::FragmentLengthDistribution;
 
 const SALMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Where the fragment-length distribution comes from when quantifying a RAD
-/// (`--fldPolicy`).
-///
-/// salmon's own RAD writer always bakes its FLD into the header so a requant
-/// reproduces the writing run exactly. That default is right for reproduction
-/// but leaves no way to ask a different question of the same file, which is
-/// what the other two variants restore.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum FldPolicy {
-    /// Use the FLD baked into the RAD header when present (exact parity with
-    /// the run that wrote the file); otherwise derive it, or fall back to the
-    /// prior for single-end libraries. The default.
-    #[default]
-    Baked,
-    /// Ignore any baked FLD and re-derive it from this RAD's uniquely-mapped
-    /// proper pairs, seeded by `--fldMean`/`--fldSD`.
-    Derive,
-    /// Ignore both the baked FLD and the observations; use `--fldMean`/`--fldSD`
-    /// alone. This is the only setting under which those flags fully determine
-    /// the distribution, so it is the one to use for a fragment-length
-    /// sensitivity analysis.
-    Prior,
-}
-
-/// Which fragment-length prior flags the user supplied explicitly, as opposed
-/// to inheriting their defaults.
-///
-/// salmon cannot warn "your `--fldMean` was ignored" without knowing the user
-/// actually typed it — every run has *some* value for these.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ExplicitFldArgs {
-    pub mean: bool,
-    pub sd: bool,
-    pub max: bool,
-}
-
-impl ExplicitFldArgs {
-    /// True when at least one fragment-length prior flag was supplied.
-    pub fn any(self) -> bool {
-        self.mean || self.sd || self.max
-    }
-
-    /// The supplied flags, formatted for a message: `--fldMean/--fldSD`.
-    pub fn names(self) -> String {
-        let mut names = Vec::new();
-        if self.mean {
-            names.push("--fldMean");
-        }
-        if self.sd {
-            names.push("--fldSD");
-        }
-        if self.max {
-            names.push("--fldMax");
-        }
-        names.join("/")
-    }
-}
-
-/// Options for alignment-based quantification.
-#[derive(Debug, Clone)]
-pub struct AlignQuantOptions {
-    /// BAM of alignments to the transcriptome (records grouped by read name)
-    pub bam: PathBuf,
-    /// output directory
-    pub output_dir: PathBuf,
-    /// library type string (recorded in output)
-    pub lib_type: String,
-    /// EM/VBEM options
-    pub em: EmOptions,
-    /// range-factorization bins (0 disables)
-    pub range_factorization_bins: u32,
-    /// soft-weight decay applied to alignment-score differences
-    pub score_exp: f64,
-    /// transcriptome FASTA (`-t`); required to train the alignment error model
-    pub transcripts: Option<PathBuf>,
-    /// reference sequences (transcript-id order, decoys included) supplied
-    /// directly instead of loading `transcripts` — used by `--deterministic`,
-    /// which already has the index and can hand its sequences to the requant
-    /// pass so bias correction needs no separate `-t`. Takes precedence over
-    /// [`Self::transcripts`] when set.
-    pub ref_seqs: Option<salmon_core::RefSeqs>,
-    /// disable the alignment error model (salmon's `--noErrorModel`)
-    pub no_error_model: bool,
-    /// opt in to the order-independent error model in `--deterministic` alignment
-    /// mode (`--errorModel`). Off by default: deterministic mode scores by the BAM
-    /// `AS` tag, which benchmarks at least as accurately against truth and runs a
-    /// single BAM pass; enabling this trains the model in a second BAM pass. Only
-    /// consulted by the `--deterministic` BAM→RAD producer, and needs `-t`.
-    pub deterministic_error_model: bool,
-    /// enable sequence-specific bias correction (`--seqBias`)
-    pub seq_bias: bool,
-    /// enable fragment-GC bias correction (`--gcBias`)
-    pub gc_bias: bool,
-    /// enable positional bias correction (`--posBias`)
-    pub pos_bias: bool,
-    /// EM iterations for the rough abundance seed that weights bias collection
-    /// when no baked prior is present (`--biasSeedEMIters`, hidden); default 11.
-    pub bias_seed_em_iters: u32,
-    /// weight multiplier for orientation-incompatible alignments; `0` drops them
-    /// (salmon's default `ignoreIncompat` behavior)
-    pub incompat_prior: f64,
-    /// fragment-length distribution prior mean, SD, and max tracked length
-    /// (`--fldMean` / `--fldSD` / `--fldMax`)
-    pub fld_mean: f64,
-    pub fld_sd: f64,
-    pub fld_max: usize,
-    /// RAD-input mode: where the fragment-length distribution comes from
-    /// (`--fldPolicy`). Ignored outside `--rad`, which has no baked FLD to
-    /// prefer.
-    pub fld_policy: FldPolicy,
-    /// which of `--fldMean`/`--fldSD`/`--fldMax` the user actually supplied.
-    /// Used only to warn when a baked FLD makes them ineffective, so that a
-    /// default-valued run stays quiet.
-    pub explicit_fld_args: ExplicitFldArgs,
-    /// `--fldMean`/`--fldSD` were supplied by the user -- to this run or, for a
-    /// deterministic run's phase 2, to the mapping pass that baked the RAD.
-    /// When `false` and the library is single-end, the FLD is only salmon's
-    /// default guess, and the RAD quantifier widens it for the single-end
-    /// length term.
-    pub fld_prior_user_supplied: bool,
-    /// wall-clock seconds a driver already spent before this call (phase 1 of
-    /// `--deterministic`, or genome projection); added to the reported
-    /// `total_time_seconds` so `meta_info.json` covers the whole run rather
-    /// than only the quantification pass
-    pub prior_seconds: f64,
-    /// start time (asctime) of that earlier phase; when set, reported as the
-    /// run's `start_time` instead of this pass's own
-    pub external_start_time: Option<String>,
-    /// keep the `cmd_info.json` an earlier phase already wrote instead of
-    /// overwriting it: reads-mode `--deterministic` phase 1 records the real
-    /// invocation (index, read files, threads); phase 2's own record would
-    /// replace it with a RAD-centric one and lose all of that (#1140)
-    pub preserve_cmd_info: bool,
-    /// this run converted alignments into the RAD it is quantifying (`-a`
-    /// `--deterministic`, genome projection) rather than being handed one.
-    /// Only metadata depends on it: `frag_length_source` must say `alignments`
-    /// — the distribution came from the input alignments — instead of leaking
-    /// `rad_baked`, which names an intermediate the user never asked for. It
-    /// cannot be inferred: `preserve_cmd_info` marks the *reads* driver, and a
-    /// standalone `--rad` (where `rad_baked` is correct) looks identical here
-    /// otherwise. Left false by anything reading a user-supplied RAD.
-    pub input_is_alignments: bool,
-    /// the read files behind this RAD, when the driver knows them (reads-mode
-    /// `--deterministic`), for `lib_format_counts.json`'s `read_files` — which
-    /// otherwise reports `[]` because a RAD does not name its reads (#1140)
-    pub read_files: Vec<String>,
-    /// `--dumpEq`: write `aux_info/eq_classes.txt.gz`, the equivalence classes
-    /// the EM consumed, collapsed by transcript set.
-    pub dump_eq: bool,
-    /// `--dumpEqWeights`: the same file with each class's per-transcript
-    /// combined weights, and without collapsing range-factorized sub-classes.
-    pub dump_eq_weights: bool,
-    /// `--noLengthCorrection`: give every transcript the same constant effective
-    /// length ([`salmon_model::NO_LENGTH_CORRECTION_EFF_LEN`], as salmon 1.x
-    /// did), instead of the fragment-length-derived one.
-    ///
-    /// For protocols whose read count does not grow with transcript length (3'
-    /// tagged-end libraries above all), any length-dependent divisor, the raw
-    /// length included, puts back a dependence the data does not have (#1243).
-    /// Bias correction is disabled with it, for the same reason: its whole job
-    /// is to adjust an effective length this mode is not computing.
-    pub no_length_correction: bool,
-    /// `--noEffectiveLengthCorrection`: divide by the raw reference length
-    /// instead of the fragment-length-derived effective length (C++ salmon's
-    /// flag of the same name). `no_length_correction` wins if both are set.
-    /// Bias correction is disabled with it too.
-    pub no_effective_length_correction: bool,
-    /// `--noFragLengthDist`: drop the fragment-length term from a placement's
-    /// weight, leaving score and compatibility to decide it.
-    pub no_frag_length_dist: bool,
-    /// `--hardFilter`: keep only a fragment's best-scoring placement(s) at
-    /// weight 1 instead of soft-weighting the rest by
-    /// `exp(-scoreExp * (best - score))`. The two are halves of one policy, and
-    /// `--scoreExp` was already honoured here, so accepting `--hardFilter` and
-    /// ignoring it left that policy half-implemented (#1140 readiness sweep).
-    pub hard_filter: bool,
-    /// `--noSingleFragProb` (inverted): model an orphan's fragment length with
-    /// the bounded-CMF ambiguous weight. When false, orphans in a paired
-    /// library take a flat `LOG_EPSILON` penalty instead, matching the reads
-    /// path (#1140, D14).
-    pub model_single_frag_prob: bool,
-    /// diagnostics born in an earlier phase the driver ran (e.g. the
-    /// deterministic alignment pass's unusable-`AS` verdict), appended to this
-    /// pass's own in `meta_info.json` — so a pipeline that only keeps the
-    /// output directory sees them, not just whoever read the log (#1140)
-    pub extra_diagnostics: Vec<salmon_core::Diagnostic>,
-    /// `--dumpBiasModels` (hidden): write the observed+expected seq/GC/pos
-    /// bias models to `bias_models.txt` for debugging / C++-parity comparison.
-    /// Written by the shared output writer from the pass's [`BiasDump`](salmon_model::dumps::BiasDump), so it
-    /// works on every path that runs bias correction (#1140: it used to exist
-    /// only on the deprecated one-pass reads path).
-    pub dump_bias_models: bool,
-    /// significant digits for the EffectiveLength and NumReads columns of
-    /// `quant.sf` (`--sigDigits`, salmon default 3)
-    pub sig_digits: u32,
-    /// number of read-position bins in the alignment error model
-    /// (`--numErrorBins`, salmon default 4)
-    pub num_error_bins: usize,
-    /// drop orphan (single-mate) placements in a paired library instead of
-    /// fragment-length-penalizing them (`--discardOrphans`, alignment mode)
-    pub discard_orphans: bool,
-    /// fragment-length sampling stride for the GC bias convolution
-    /// (`--biasSpeedSamp`, default 5)
-    pub bias_speed_samp: usize,
-    /// disable the lower barrier on bias-corrected effective lengths
-    /// (`--noBiasLengthThreshold`)
-    pub no_bias_length_threshold: bool,
-    /// GC bias model bin counts (`--numGCBins` × `--conditionalGCBins`, 25×3)
-    pub gc_bins: usize,
-    pub cond_gc_bins: usize,
-    /// skip abundance estimation + `quant.sf`, emitting only eq-classes,
-    /// library type, and metadata (salmon's `--skipQuant`)
-    pub skip_quant: bool,
-    /// number of posterior bootstrap replicates to draw (`--numBootstraps`, 0 = off)
-    pub num_bootstraps: u32,
-    /// number of posterior Gibbs samples to draw (`--numGibbsSamples`, 0 = off);
-    /// ignored when `num_bootstraps > 0` (bootstrap takes precedence, like reads mode)
-    pub num_gibbs_samples: u32,
-    /// Gibbs thinning factor (`--thinningFactor`, salmon default 16)
-    pub thinning_factor: u32,
-    /// Optional shared progress counters. When `Some`, the BAM pass reports
-    /// processed/mapped fragment counts here as it runs so the caller can drive
-    /// a live progress display. `None` (the default) disables sharing.
-    pub progress: Option<std::sync::Arc<salmon_core::ProgressCounters>>,
-}
-
-impl AlignQuantOptions {
-    /// The effective-length mode `--noLengthCorrection` and
-    /// `--noEffectiveLengthCorrection` select.
-    pub fn length_correction(&self) -> salmon_model::LengthCorrection {
-        salmon_model::LengthCorrection::from_flags(
-            self.no_length_correction,
-            self.no_effective_length_correction,
-        )
-    }
-
-    pub fn new(bam: PathBuf, output_dir: PathBuf) -> Self {
-        Self {
-            bam,
-            output_dir,
-            lib_type: "IU".to_string(),
-            em: EmOptions::default(),
-            range_factorization_bins: 4,
-            score_exp: 1.0,
-            transcripts: None,
-            ref_seqs: None,
-            no_error_model: false,
-            deterministic_error_model: false,
-            seq_bias: false,
-            gc_bias: false,
-            pos_bias: false,
-            bias_seed_em_iters: 11,
-            incompat_prior: 0.0,
-            fld_mean: 250.0,
-            fld_sd: 25.0,
-            fld_max: 1000,
-            fld_policy: FldPolicy::default(),
-            explicit_fld_args: ExplicitFldArgs::default(),
-            fld_prior_user_supplied: false,
-            prior_seconds: 0.0,
-            external_start_time: None,
-            preserve_cmd_info: false,
-            input_is_alignments: false,
-            read_files: Vec::new(),
-            dump_eq: false,
-            dump_eq_weights: false,
-            no_length_correction: false,
-            no_effective_length_correction: false,
-            no_frag_length_dist: false,
-            hard_filter: false,
-            model_single_frag_prob: true,
-            extra_diagnostics: Vec::new(),
-            dump_bias_models: false,
-            sig_digits: 3,
-            num_error_bins: 4,
-            discard_orphans: false,
-            bias_speed_samp: 5,
-            no_bias_length_threshold: false,
-            gc_bins: salmon_model::gcbias::DEFAULT_GC_BINS,
-            cond_gc_bins: salmon_model::gcbias::DEFAULT_COND_BINS,
-            skip_quant: false,
-            num_bootstraps: 0,
-            num_gibbs_samples: 0,
-            thinning_factor: 16,
-            progress: None,
-        }
-    }
-}
-
-/// Quantification results.
 /// What a quantification run read its fragments from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FragmentSource {
@@ -363,6 +76,7 @@ pub enum FragmentSource {
     Rad,
 }
 
+/// Quantification results.
 #[derive(Debug, Clone)]
 pub struct AlignQuantResult {
     pub names: Vec<String>,
@@ -1726,8 +1440,8 @@ impl AlignQuantResult {
     }
 }
 
-fn write_outputs(opts: &AlignQuantOptions, res: &AlignQuantResult) -> Result<()> {
-    let dir = &opts.output_dir;
+fn write_outputs(opts: &InferenceOptions, run: &QuantRun, res: &AlignQuantResult) -> Result<()> {
+    let dir = &run.output_dir;
     std::fs::create_dir_all(dir.join("aux_info")).context("creating output dirs")?;
 
     // Which references get output rows: everything except the RAD-recorded
@@ -1959,7 +1673,10 @@ fn write_outputs(opts: &AlignQuantOptions, res: &AlignQuantResult) -> Result<()>
         let counts = salmon_core::LibFormatCountsFile::new(
             // The reads behind the RAD when the driver knows them (reads-mode
             // --deterministic); a standalone --rad/-a input has none to name.
-            opts.read_files.clone(),
+            match &run.input {
+                RunInput::Reads(inv) => inv.read_files(),
+                _ => Vec::new(),
+            },
             expected,
             res.num_mapped,
             res.num_compatible_fragments,
@@ -2029,13 +1746,12 @@ fn write_outputs(opts: &AlignQuantOptions, res: &AlignQuantResult) -> Result<()>
         // the FLD (paired) or defaulted it (single-end, no lengths to observe);
         // the intermediate RAD merely carried it, and the user never asked for
         // that RAD. Which input phase 1 read decides the spelling —
-        // `preserve_cmd_info` marks the reads driver, `input_is_alignments` the
+        // `RunInput::Reads` is the reads driver, `RunInput::Alignments` the
         // `-a`/genome-projection drivers. The rad_baked* spellings stay for
-        // standalone `--rad`, where the RAD really is the source and neither
-        // flag is set (#1140).
+        // standalone `--rad`, where the RAD really is the source (#1140).
         frag_length_source: match (
-            opts.preserve_cmd_info,
-            opts.input_is_alignments,
+            run.input.is_reads(),
+            run.input.is_alignments(),
             res.frag_len_source,
         ) {
             (true, _, salmon_model::FragLengthSource::RadBaked) => {
@@ -2145,7 +1861,7 @@ fn write_outputs(opts: &AlignQuantOptions, res: &AlignQuantResult) -> Result<()>
         diagnostics: {
             let mut d = res.diagnostics.clone();
             d.extend(lib_diags.iter().cloned());
-            d.extend(opts.extra_diagnostics.iter().cloned());
+            d.extend(run.extra_diagnostics.iter().cloned());
             d
         },
         call: "quant".to_string(),
@@ -2224,9 +1940,9 @@ fn write_outputs(opts: &AlignQuantOptions, res: &AlignQuantResult) -> Result<()>
     // machine-readable meta_info.json was always right; only this human-facing
     // summary lied (#1140 readiness sweep).
     //
-    // `preserve_cmd_info` marks the integrated reads flow, the same signal the
+    // `RunInput::Reads` marks the integrated reads flow, the same signal the
     // invocation record and the fragment-length provenance use.
-    let reads_run = opts.preserve_cmd_info;
+    let reads_run = run.input.is_reads();
     let mode = if reads_run {
         "reads mode"
     } else {
@@ -2290,19 +2006,23 @@ fn write_outputs(opts: &AlignQuantOptions, res: &AlignQuantResult) -> Result<()>
     }
     let cmd = CmdInfo {
         salmon_version: SALMON_VERSION.to_string(),
-        alignments: opts.bam.display().to_string(),
-        targets: opts
-            .transcripts
-            .as_ref()
+        alignments: match &run.input {
+            RunInput::Alignments { alignments, .. } => alignments.display().to_string(),
+            RunInput::Rad { rad, .. } => rad.display().to_string(),
+            RunInput::Reads(_) => String::new(),
+        },
+        targets: run
+            .input
+            .targets()
             .map(|p| p.display().to_string())
             .unwrap_or_default(),
         lib_type: opts.lib_type.clone(),
-        output: opts.output_dir.display().to_string(),
+        output: run.output_dir.display().to_string(),
         aux_dir: "aux_info".to_string(),
     };
     // Phase 2 of a two-phase driver keeps phase 1's record of the real
     // invocation rather than replacing it with a RAD-centric one (#1140).
-    if !opts.preserve_cmd_info {
+    if !run.input.is_reads() {
         std::fs::write(
             dir.join("cmd_info.json"),
             serde_json::to_string_pretty(&cmd)?,
@@ -2459,7 +2179,7 @@ mod tests {
     /// re-deriving a distribution and quietly changing the answer.
     fn fld_policy_defaults_to_baked() {
         assert_eq!(FldPolicy::default(), FldPolicy::Baked);
-        let opts = AlignQuantOptions::new("x.rad".into(), "out".into());
+        let opts = InferenceOptions::new("IU");
         assert_eq!(opts.fld_policy, FldPolicy::Baked);
         assert!(!opts.explicit_fld_args.any());
     }

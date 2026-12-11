@@ -4,7 +4,9 @@
 
 use std::path::Path;
 
-use salmon_align::{quantify_rad, AlignQuantOptions, FldPolicy};
+mod common;
+use common::Opts;
+use salmon_align::FldPolicy;
 use salmon_rad::{
     frag_map_type, FragmentChunkBuf, RadHit, RadOutputWriter, RadProfile, SalmonBulkContext,
     FRAG_LEN_UNPAIRED,
@@ -101,11 +103,11 @@ fn write_rad_codec(
     w.finalize().unwrap();
 }
 
-fn opts_for(out: &Path) -> AlignQuantOptions {
-    let mut o = AlignQuantOptions::new(out.join("unused.rad"), out.to_path_buf());
-    o.lib_type = "IU".to_string();
-    o.fld_mean = 200.0;
-    o.fld_sd = 20.0;
+fn opts_for(out: &Path) -> Opts {
+    let mut o = Opts::rad(&out.join("unused.rad"), out);
+    o.inf.lib_type = "IU".to_string();
+    o.inf.fld_mean = 200.0;
+    o.inf.fld_sd = 20.0;
     o
 }
 
@@ -152,7 +154,7 @@ fn unique_mappings_recover_exact_counts() {
 
     let out = tmp.path().join("quant");
     std::fs::create_dir_all(&out).unwrap();
-    let res = quantify_rad(&opts_for(&out), &rad).expect("quantify_rad");
+    let res = opts_for(&out).quantify(&rad).expect("quantify_rad");
 
     assert_eq!(res.names, vec!["t0", "t1", "t2"]);
     assert_eq!(res.num_processed, 600);
@@ -195,7 +197,7 @@ fn multimapping_resolves_toward_higher_abundance() {
 
     let out = tmp.path().join("quant");
     std::fs::create_dir_all(&out).unwrap();
-    let res = quantify_rad(&opts_for(&out), &rad).expect("quantify_rad");
+    let res = opts_for(&out).quantify(&rad).expect("quantify_rad");
 
     assert_eq!(res.num_mapped, 500);
     let sum: f64 = res.counts.iter().sum();
@@ -237,9 +239,7 @@ fn compressed_rad_quantifies_identically() {
         write_rad_codec(&rad, &names, &lens, RadProfile::Sketch, &frags, None, codec);
         let out = tmp.path().join("q");
         std::fs::create_dir_all(&out).unwrap();
-        quantify_rad(&opts_for(&out), &rad)
-            .expect("quantify_rad")
-            .counts
+        opts_for(&out).quantify(&rad).expect("quantify_rad").counts
     };
 
     let base = quant_with(ChunkCodec::None);
@@ -334,7 +334,9 @@ fn run_piscem_bulk_quant(version: libradicl::header::SpecVersion) -> [u8; 8] {
 
     let out = tmp.path().join("quant");
     std::fs::create_dir_all(&out).unwrap();
-    let res = quantify_rad(&opts_for(&out), &rad).expect("quantify_rad (piscem)");
+    let res = opts_for(&out)
+        .quantify(&rad)
+        .expect("quantify_rad (piscem)");
 
     assert_eq!(res.names, names);
     assert_eq!(res.num_processed, 400);
@@ -418,7 +420,7 @@ fn rad_quant_never_loses_fragments() {
             .num_threads(threads)
             .build()
             .unwrap();
-        let res = pool.install(|| quantify_rad(&opts_for(&out), &rad).unwrap());
+        let res = pool.install(|| opts_for(&out).quantify(&rad).unwrap());
 
         assert_eq!(
             res.num_processed, total,
@@ -474,7 +476,7 @@ fn thread_count_invariant() {
             .num_threads(threads)
             .build()
             .unwrap();
-        pool.install(|| quantify_rad(&opts_for(&out), &rad).unwrap().counts)
+        pool.install(|| opts_for(&out).quantify(&rad).unwrap().counts)
     };
 
     let c1 = run(1);
@@ -522,7 +524,7 @@ fn baked_fld_is_used_not_derived() {
 
     let out = tmp.path().join("quant");
     std::fs::create_dir_all(&out).unwrap();
-    let res = quantify_rad(&opts_for(&out), &rad).expect("quantify_rad");
+    let res = opts_for(&out).quantify(&rad).expect("quantify_rad");
 
     // counts are still exact (FLD doesn't affect unique mappings)…
     assert!(
@@ -557,7 +559,7 @@ fn baked_fld_is_reported_as_the_frag_length_source() {
     std::fs::create_dir_all(&out).unwrap();
     write_baked_fld_rad(&rad);
 
-    let res = quantify_rad(&opts_for(&out), &rad).expect("quantify_rad");
+    let res = opts_for(&out).quantify(&rad).expect("quantify_rad");
     assert_eq!(res.frag_len_source.as_str(), "rad_baked");
 }
 
@@ -575,8 +577,8 @@ fn fld_policy_derive_ignores_the_baked_distribution() {
     write_baked_fld_rad(&rad);
 
     let mut opts = opts_for(&out);
-    opts.fld_policy = FldPolicy::Derive;
-    let res = quantify_rad(&opts, &rad).expect("quantify_rad");
+    opts.inf.fld_policy = FldPolicy::Derive;
+    let res = opts.quantify(&rad).expect("quantify_rad");
 
     assert_eq!(res.frag_len_source.as_str(), "rad_derived");
     assert!(
@@ -611,10 +613,10 @@ fn fld_policy_prior_puts_fld_args_in_control() {
     write_baked_fld_rad(&rad);
 
     let mut opts = opts_for(&out);
-    opts.fld_policy = FldPolicy::Prior;
-    opts.fld_mean = 350.0;
-    opts.fld_sd = 15.0;
-    let res = quantify_rad(&opts, &rad).expect("quantify_rad");
+    opts.inf.fld_policy = FldPolicy::Prior;
+    opts.inf.fld_mean = 350.0;
+    opts.inf.fld_sd = 15.0;
+    let res = opts.quantify(&rad).expect("quantify_rad");
 
     assert_eq!(res.frag_len_source.as_str(), "prior");
     assert!(
@@ -638,10 +640,10 @@ fn fld_policy_prior_makes_different_priors_produce_different_results() {
         std::fs::create_dir_all(&out).unwrap();
         write_baked_fld_rad(&rad);
         let mut opts = opts_for(&out);
-        opts.fld_policy = policy;
-        opts.fld_mean = mean;
-        opts.fld_sd = 20.0;
-        let res = quantify_rad(&opts, &rad).expect("quantify_rad");
+        opts.inf.fld_policy = policy;
+        opts.inf.fld_mean = mean;
+        opts.inf.fld_sd = 20.0;
+        let res = opts.quantify(&rad).expect("quantify_rad");
         (res.eff_lengths.clone(), res.frag_len_mean)
     };
 
@@ -720,13 +722,13 @@ fn auto_orientation_derives_fld_from_majority_bucket() {
     // as strand-incompatible (default `incompat_prior` = 0 ⇒ ignore), leaving 300
     // mapped. The FLD is still derived only from the majority (opposite-strand)
     // bucket, so its mean is ~200, not contaminated by the minority's 800s.
-    let mut o = AlignQuantOptions::new(tmp.path().join("unused.rad"), tmp.path().to_path_buf());
-    o.lib_type = "A".to_string();
-    o.fld_mean = 250.0;
-    o.fld_sd = 25.0;
+    let mut o = Opts::rad(&tmp.path().join("unused.rad"), tmp.path());
+    o.inf.lib_type = "A".to_string();
+    o.inf.fld_mean = 250.0;
+    o.inf.fld_sd = 25.0;
     let out = tmp.path().join("quant");
     std::fs::create_dir_all(&out).unwrap();
-    let res = quantify_rad(&o, &rad).expect("quantify_rad");
+    let res = o.quantify(&rad).expect("quantify_rad");
 
     assert_eq!(
         res.num_mapped, 300,
@@ -785,9 +787,9 @@ fn baked_library_format_is_authoritative_under_auto() {
     w.set_library_format(2);
     w.finalize().unwrap();
 
-    let mut o = AlignQuantOptions::new(tmp.path().join("unused.rad"), tmp.path().to_path_buf());
-    o.lib_type = "A".to_string();
-    let res = quantify_rad(&o, &rad).expect("quantify_rad");
+    let mut o = Opts::rad(&tmp.path().join("unused.rad"), tmp.path());
+    o.inf.lib_type = "A".to_string();
+    let res = o.quantify(&rad).expect("quantify_rad");
 
     // Baked ISR ⇒ the ISF-observed inward/forward pairs are strand-incompatible and
     // (default `incompat_prior` = 0) dropped — so nothing maps.
@@ -834,10 +836,10 @@ fn pos_bias_rad_runs() {
     write_rad(&rad, &names, &lens, RadProfile::Sketch, &frags, None);
 
     let mut o = opts_for(&tmp.path().join("quant"));
-    o.pos_bias = true;
-    o.transcripts = Some(fa);
-    std::fs::create_dir_all(&o.output_dir).unwrap();
-    let res = quantify_rad(&o, &rad).expect("quantify_rad --posBias");
+    o.inf.pos_bias = true;
+    o.set_transcripts(fa);
+    std::fs::create_dir_all(&o.run.output_dir).unwrap();
+    let res = o.quantify(&rad).expect("quantify_rad --posBias");
 
     // mass conserved, and the positional bias model was populated.
     let sum: f64 = res.counts.iter().sum();
@@ -872,7 +874,7 @@ fn bias_ref_seq_fixture(tmp: &Path) -> (std::path::PathBuf, Vec<Vec<u8>>) {
 }
 
 /// Bias correction can take its reference sequences directly via
-/// `AlignQuantOptions::ref_seqs` instead of a `-t` FASTA — the path
+/// `QuantRun::ref_seqs` instead of a `-t` FASTA — the path
 /// `--deterministic` uses to hand phase-2 the index's own sequences. No
 /// `transcripts` is set here.
 #[test]
@@ -883,11 +885,16 @@ fn gc_bias_rad_uses_ref_seqs_without_transcripts() {
     let (rad, ref_seqs) = bias_ref_seq_fixture(tmp.path());
 
     let mut o = opts_for(&tmp.path().join("quant"));
-    o.gc_bias = true;
-    o.ref_seqs = Some(salmon_core::RefSeqs::from_sequences(ref_seqs));
-    assert!(o.transcripts.is_none(), "this path must not need -t");
-    std::fs::create_dir_all(&o.output_dir).unwrap();
-    let res = quantify_rad(&o, &rad).expect("quantify_rad --gcBias via ref_seqs");
+    o.inf.gc_bias = true;
+    o.run.ref_seqs = Some(salmon_core::RefSeqs::from_sequences(ref_seqs));
+    assert!(
+        o.run.input.targets().is_none(),
+        "this path must not need -t"
+    );
+    std::fs::create_dir_all(&o.run.output_dir).unwrap();
+    let res = o
+        .quantify(&rad)
+        .expect("quantify_rad --gcBias via ref_seqs");
 
     let sum: f64 = res.counts.iter().sum();
     assert!((sum - 600.0).abs() < 1.0, "Σcounts = {sum}");
@@ -908,11 +915,11 @@ fn pos_bias_rad_needs_no_reference_sequences() {
 
     let run = |label: &str, seqs: Option<salmon_core::RefSeqs>| {
         let mut o = opts_for(&tmp.path().join(label));
-        o.pos_bias = true;
-        o.ref_seqs = seqs;
-        assert!(o.transcripts.is_none());
-        std::fs::create_dir_all(&o.output_dir).unwrap();
-        quantify_rad(&o, &rad).expect("quantify_rad --posBias")
+        o.inf.pos_bias = true;
+        o.run.ref_seqs = seqs;
+        assert!(o.run.input.targets().is_none());
+        std::fs::create_dir_all(&o.run.output_dir).unwrap();
+        o.quantify(&rad).expect("quantify_rad --posBias")
     };
     let bare = run("bare", None);
     let with_seqs = run(
@@ -935,17 +942,20 @@ fn all_bias_rad_is_thread_invariant() {
 
     let run = |label: &str, threads: usize| {
         let mut o = opts_for(&tmp.path().join(format!("quant_{label}")));
-        o.seq_bias = true;
-        o.gc_bias = true;
-        o.pos_bias = true;
-        o.ref_seqs = Some(salmon_core::RefSeqs::from_sequences(ref_seqs.clone()));
-        assert!(o.transcripts.is_none(), "this path must not need -t");
-        std::fs::create_dir_all(&o.output_dir).unwrap();
+        o.inf.seq_bias = true;
+        o.inf.gc_bias = true;
+        o.inf.pos_bias = true;
+        o.run.ref_seqs = Some(salmon_core::RefSeqs::from_sequences(ref_seqs.clone()));
+        assert!(
+            o.run.input.targets().is_none(),
+            "this path must not need -t"
+        );
+        std::fs::create_dir_all(&o.run.output_dir).unwrap();
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
             .unwrap()
-            .install(|| quantify_rad(&o, &rad).expect("quantify_rad via ref_seqs"))
+            .install(|| o.quantify(&rad).expect("quantify_rad via ref_seqs"))
     };
 
     let single = run("bias_1t", 1);
@@ -1173,7 +1183,7 @@ fn measure_thread_count_fp_deviation() {
             .num_threads(threads)
             .build()
             .unwrap();
-        pool.install(|| quantify_rad(&opts_for(&out), &rad).unwrap().counts)
+        pool.install(|| opts_for(&out).quantify(&rad).unwrap().counts)
     };
 
     let baseline = run(1, 0);
@@ -1233,7 +1243,7 @@ fn no_length_correction_uses_constant_length() {
 
     let out = dir.path().join("corrected");
     std::fs::create_dir_all(&out).unwrap();
-    let corrected = quantify_rad(&opts_for(&out), &rad).unwrap();
+    let corrected = opts_for(&out).quantify(&rad).unwrap();
     assert!(
         corrected
             .eff_lengths
@@ -1248,8 +1258,8 @@ fn no_length_correction_uses_constant_length() {
     let out = dir.path().join("constant");
     std::fs::create_dir_all(&out).unwrap();
     let mut opts = opts_for(&out);
-    opts.no_length_correction = true;
-    let constant = quantify_rad(&opts, &rad).unwrap();
+    opts.inf.no_length_correction = true;
+    let constant = opts.quantify(&rad).unwrap();
     assert!(
         constant
             .eff_lengths
@@ -1263,8 +1273,8 @@ fn no_length_correction_uses_constant_length() {
     let out = dir.path().join("raw");
     std::fs::create_dir_all(&out).unwrap();
     let mut opts = opts_for(&out);
-    opts.no_effective_length_correction = true;
-    let raw = quantify_rad(&opts, &rad).unwrap();
+    opts.inf.no_effective_length_correction = true;
+    let raw = opts.quantify(&rad).unwrap();
     assert_eq!(
         raw.eff_lengths,
         raw.lengths.iter().map(|&l| l as f64).collect::<Vec<_>>(),
@@ -1274,9 +1284,9 @@ fn no_length_correction_uses_constant_length() {
     // Both flags: --noLengthCorrection wins, as in C++ salmon.
     let out = dir.path().join("both");
     std::fs::create_dir_all(&out).unwrap();
-    opts.output_dir = out;
-    opts.no_length_correction = true;
-    let both = quantify_rad(&opts, &rad).unwrap();
+    opts.run.output_dir = out;
+    opts.inf.no_length_correction = true;
+    let both = opts.quantify(&rad).unwrap();
     assert_eq!(both.eff_lengths, constant.eff_lengths);
 }
 
@@ -1307,8 +1317,8 @@ fn no_length_correction_keeps_length_out_of_the_split() {
     let out = dir.path().join("q");
     std::fs::create_dir_all(&out).unwrap();
     let mut opts = opts_for(&out);
-    opts.no_length_correction = true;
-    let res = quantify_rad(&opts, &rad).unwrap();
+    opts.inf.no_length_correction = true;
+    let res = opts.quantify(&rad).unwrap();
     let total: f64 = res.counts.iter().sum();
     assert!((total - 5000.0).abs() < 1e-6, "{:?}", res.counts);
     assert!(
@@ -1353,8 +1363,8 @@ fn no_frag_length_dist_changes_weights_not_lengths() {
         let out = dir.path().join(tag);
         std::fs::create_dir_all(&out).unwrap();
         let mut opts = opts_for(&out);
-        opts.no_frag_length_dist = no_fld;
-        quantify_rad(&opts, &rad).unwrap()
+        opts.inf.no_frag_length_dist = no_fld;
+        opts.quantify(&rad).unwrap()
     };
     let with = run(false, "with_fld");
     let without = run(true, "without_fld");

@@ -27,14 +27,14 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use crate::{MapResult, QuantOptions};
+use crate::{InferenceOptions, MapOptions, MapResult};
 
 /// This build's version, read from Cargo.toml at compile time and recorded in
 /// every output file for provenance.
 pub(crate) const SALMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Write the standard salmon output set into `opts.output_dir`.
-pub fn write_outputs(opts: &QuantOptions, res: &MapResult) -> Result<()> {
+pub fn write_outputs(opts: &MapOptions, inf: &InferenceOptions, res: &MapResult) -> Result<()> {
     let dir = &opts.output_dir;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     std::fs::create_dir_all(dir.join("aux_info")).context("creating aux_info")?;
@@ -42,7 +42,7 @@ pub fn write_outputs(opts: &QuantOptions, res: &MapResult) -> Result<()> {
     // The mapping pass estimates no abundances, so (like salmon's
     // `--skipQuant`) it writes no quant.sf; the requant pass writes it, and
     // overwrites the metadata below, when the run continues.
-    write_cmd_info(&dir.join("cmd_info.json"), opts)?;
+    write_cmd_info(&dir.join("cmd_info.json"), opts, inf)?;
     // The library-format warnings are structured diagnostics: written into
     // `meta_info.json`'s `diagnostics` alongside the run's own, so a pipeline
     // that only keeps the output directory sees them (#1140).
@@ -50,6 +50,7 @@ pub fn write_outputs(opts: &QuantOptions, res: &MapResult) -> Result<()> {
     write_meta_info(
         &dir.join("aux_info").join("meta_info.json"),
         opts,
+        inf,
         res,
         &lib_diags,
     )?;
@@ -72,7 +73,7 @@ pub fn write_outputs(opts: &QuantOptions, res: &MapResult) -> Result<()> {
 }
 /// `logs/salmon_quant.log`: a concise run summary. salmon's log is more verbose,
 /// but downstream tools key off the JSON; this records the salient counters.
-fn write_quant_log(path: &Path, opts: &QuantOptions, res: &MapResult) -> Result<()> {
+fn write_quant_log(path: &Path, opts: &MapOptions, res: &MapResult) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).context("creating logs")?;
     }
@@ -149,11 +150,11 @@ fn paths_to_strings(paths: &[std::path::PathBuf]) -> Vec<String> {
     paths.iter().map(|p| p.display().to_string()).collect()
 }
 
-fn write_cmd_info(path: &Path, opts: &QuantOptions) -> Result<()> {
+fn write_cmd_info(path: &Path, opts: &MapOptions, inf: &InferenceOptions) -> Result<()> {
     let info = CmdInfo {
         salmon_version: SALMON_VERSION.to_string(),
         index: opts.index_dir.display().to_string(),
-        lib_type: opts.lib_type.clone(),
+        lib_type: inf.lib_type.clone(),
         output: opts.output_dir.display().to_string(),
         mates1: paths_to_strings(&opts.mates1),
         mates2: paths_to_strings(&opts.mates2),
@@ -171,7 +172,7 @@ fn write_cmd_info(path: &Path, opts: &QuantOptions) -> Result<()> {
 /// [`salmon_core::LibFormatCountsFile`], shared with the alignment/RAD writer.
 fn write_lib_counts(
     path: &Path,
-    opts: &QuantOptions,
+    opts: &MapOptions,
     res: &MapResult,
 ) -> Result<Vec<crate::Diagnostic>> {
     let mut read_files = paths_to_strings(&opts.mates1);
@@ -297,7 +298,8 @@ struct MetaInfo {
 
 fn write_meta_info(
     path: &Path,
-    opts: &QuantOptions,
+    opts: &MapOptions,
+    inf: &InferenceOptions,
     res: &MapResult,
     lib_diags: &[crate::Diagnostic],
 ) -> Result<()> {
@@ -319,7 +321,7 @@ fn write_meta_info(
     // The mapping pass draws no posterior samples.
     let samp_type = "none";
     // eq-class properties match salmon's default in-memory representation.
-    let eq_class_properties = if opts.range_factorization_bins > 0 {
+    let eq_class_properties = if inf.range_factorization_bins > 0 {
         vec!["range_factorized".to_string(), "gzipped".to_string()]
     } else {
         vec!["gzipped".to_string()]
@@ -327,7 +329,7 @@ fn write_meta_info(
     let meta = MetaInfo {
         salmon_version: SALMON_VERSION.to_string(),
         samp_type: samp_type.to_string(),
-        opt_type: if opts.em.use_vbem { "vb" } else { "em" }.to_string(),
+        opt_type: if inf.em.use_vbem { "vb" } else { "em" }.to_string(),
         quant_errors: vec![],
         num_libraries: 1,
         library_types: vec![res.library_type.clone()],
@@ -335,9 +337,9 @@ fn write_meta_info(
         frag_length_mean: res.frag_len_mean,
         frag_length_sd: res.frag_len_sd,
         frag_length_source: res.frag_len_source.as_str(),
-        seq_bias_correct: opts.seq_bias,
+        seq_bias_correct: inf.seq_bias,
         gc_bias_correct: false,
-        pos_bias_correct: opts.pos_bias,
+        pos_bias_correct: inf.pos_bias,
         // Not the seq/GC/pos bin count, despite the name. C++ salmon writes
         // `bcounts.size()` here (`GZipWriter.cpp:532`), where `bcounts` is the
         // *legacy* k-mer read-bias histogram `ReadKmerDist<6>` — a compile-time
@@ -383,7 +385,8 @@ fn write_meta_info(
                 .map_or(0, |fdi| res.names.len().saturating_sub(fdi))
         },
         num_eq_classes: 0,
-        serialized_eq_classes: opts.dump_eq || opts.dump_eq_weights,
+        // The classes are built (and dumped) by the quantification pass.
+        serialized_eq_classes: false,
         eq_class_properties,
         length_classes: res.length_classes.clone(),
         num_processed: res.num_processed,
@@ -399,7 +402,7 @@ fn write_meta_info(
         num_orphan: res.num_orphan,
         meta_info_complete: missing_meta_info_fields.is_empty(),
         incomplete_meta_info_fields: missing_meta_info_fields,
-        range_factorization_bins: opts.range_factorization_bins,
+        range_factorization_bins: inf.range_factorization_bins,
         num_em_iterations: res.em_iters,
         em_converged: res.em_converged,
         em_components: res.em_components.as_ref().map(|c| c.to_meta()),

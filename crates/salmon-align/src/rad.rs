@@ -82,8 +82,8 @@ use salmon_model::{
 use salmon_rad::{RadInputProfile, SalmonBulkRecord};
 
 use crate::{
-    asctime_now, logsumexp, logsumexp_iter, logsumexp_one, AlignQuantOptions, AlignQuantResult,
-    ExplicitFldArgs, FldPolicy,
+    asctime_now, logsumexp, logsumexp_iter, logsumexp_one, AlignQuantResult, ExplicitFldArgs,
+    FldPolicy, InferenceOptions, QuantRun, RunInput,
 };
 
 /// Floor for abundances feeding the bias-collection posterior (avoid `ln(0)`).
@@ -1866,8 +1866,12 @@ where
 ///
 /// Phase 2 of every default path, not just `salmon quant --rad` — see the module
 /// docs before writing a diagnostic that names an input flag.
-pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQuantResult> {
-    let start_time = opts.external_start_time.clone().unwrap_or_else(asctime_now);
+pub fn quantify_rad(
+    opts: &InferenceOptions,
+    run: &QuantRun,
+    rad_path: &Path,
+) -> Result<AlignQuantResult> {
+    let start_time = run.external_start_time.clone().unwrap_or_else(asctime_now);
     let run_timer = std::time::Instant::now();
     let mut timer = PhaseTimer::new();
 
@@ -1888,7 +1892,7 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
     let bias_on =
         (opts.seq_bias || opts.gc_bias || opts.pos_bias) && opts.length_correction().is_effective();
     let needs_ref_bytes = bias_on && (opts.seq_bias || opts.gc_bias);
-    if needs_ref_bytes && opts.ref_seqs.is_none() && opts.transcripts.is_none() {
+    if needs_ref_bytes && run.ref_seqs.is_none() && run.input.targets().is_none() {
         let mut requested = Vec::new();
         if opts.seq_bias {
             requested.push("--seqBias");
@@ -2021,7 +2025,12 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
             FragLengthSource::RadBaked
         };
         tracing::info!("using fragment-length distribution baked in the RAD header");
-        warn_baked_fld_overrides(&opts.explicit_fld_args, &baked, source);
+        // Only a RAD the user supplied can make their flags ineffective this
+        // way: every other driver baked this distribution itself, moments
+        // ago, from those very flags.
+        if matches!(run.input, RunInput::Rad { .. }) {
+            warn_baked_fld_overrides(&opts.explicit_fld_args, &baked, source);
+        }
         (baked, source)
     } else if derive_fld_pass {
         let (f, detected) = match profile {
@@ -2093,8 +2102,7 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
     // from the user, here or in the mapping run that baked it), widen it to an
     // SD of at least `SE_DEFAULT_PRIOR_MIN_CV` x mean: the default is a guess
     // about this library, and the bound is only as good as its lower tail.
-    let user_prior =
-        opts.fld_prior_user_supplied || opts.explicit_fld_args.mean || opts.explicit_fld_args.sd;
+    let user_prior = opts.explicit_fld_args.mean || opts.explicit_fld_args.sd;
     let default_prior_only = matches!(
         fld_source,
         FragLengthSource::Prior | FragLengthSource::RadBakedPrior
@@ -2148,8 +2156,8 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
     use std::borrow::Cow;
     let ref_bytes: Cow<'_, salmon_core::RefSeqs> = if !needs_ref_bytes {
         Cow::Owned(salmon_core::RefSeqs::default())
-    } else if let Some(rs) = &opts.ref_seqs {
-        // Sequences supplied directly (e.g. by `--deterministic`, from the index).
+    } else if let Some(rs) = &run.ref_seqs {
+        // Sequences supplied directly (e.g. by the reads driver, from the index).
         // They are in transcript-id order, which is the RAD ref-name order.
         anyhow::ensure!(
             rs.len() == names.len(),
@@ -2160,7 +2168,7 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
         Cow::Borrowed(rs)
     } else {
         Cow::Owned(salmon_core::RefSeqs::from_sequences(crate::load_ref_bytes(
-            opts.transcripts.as_ref().unwrap(),
+            run.input.targets().unwrap(),
             &names,
             &lengths,
         )?))
@@ -2317,13 +2325,8 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
     // deterministic run's first pass maps and writes the RAD without ever
     // assembling a class (COMBINE-lab/salmon#1140).
     if opts.dump_eq || opts.dump_eq_weights {
-        salmon_eqclass::write_eq_classes(
-            &opts.output_dir,
-            &names,
-            &collapsed,
-            opts.dump_eq_weights,
-        )
-        .context("writing eq_classes.txt.gz")?;
+        salmon_eqclass::write_eq_classes(&run.output_dir, &names, &collapsed, opts.dump_eq_weights)
+            .context("writing eq_classes.txt.gz")?;
     }
 
     // Deterministic EM from a uniform start. With a fixed FLD the collapsed
@@ -2579,7 +2582,7 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
     // this pass's own; *recording* into meta_info.json happens once, in the
     // shared output writer, so the alignment path honours the field too
     // (#1140 — do not extend `diagnostics` with them here or they double).
-    for d in diagnostics.iter().chain(opts.extra_diagnostics.iter()) {
+    for d in diagnostics.iter().chain(run.extra_diagnostics.iter()) {
         if d.severity == "error" {
             tracing::error!("{}", d.message);
         } else {
@@ -2617,11 +2620,11 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
         em_converged,
         em_components,
         detected_library_type,
-        total_seconds: opts.prior_seconds + run_timer.elapsed().as_secs_f64(),
+        total_seconds: run.prior_seconds + run_timer.elapsed().as_secs_f64(),
         peak_rss_kb: salmon_core::peak_rss_kb(),
         diagnostics,
     };
-    crate::write_outputs(opts, &result)?;
+    crate::write_outputs(opts, run, &result)?;
     timer.mark("output");
     Ok(result)
 }
