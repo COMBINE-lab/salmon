@@ -579,7 +579,9 @@ pub fn try_posterior_sample(
                 opts.prior * len.max(1.0)
             };
             if !a.is_finite() || a >= POSTERIOR_PRIOR_LIMIT {
-                return Err(format!("posterior prior too large for transcript {t}: {a}"));
+                return Err(format!(
+                    "posterior prior too large for transcript {t}: {a:e}"
+                ));
             }
         }
     }

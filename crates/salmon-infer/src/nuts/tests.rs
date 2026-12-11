@@ -706,9 +706,11 @@ fn checked_dispatch_rejects_unusable_classes_and_prior_overflow() {
             run(&p, &opts).unwrap(),
             crate::posterior_sample(&p, &[100.0; 2], &[50.0; 2], &opts, 7)
         );
-        assert!(run(&p, &opts.clone().with_prior(Some(1e308)))
-            .unwrap_err()
-            .contains("transcript 0"));
+        // the value is printed in scientific notation, not as 309 digits
+        assert_eq!(
+            run(&p, &opts.clone().with_prior(Some(1e308))).unwrap_err(),
+            "posterior prior too large for transcript 0: 1e308"
+        );
         p.weights.fill(0.0);
         assert!(run(&p, &opts).unwrap_err().contains("class 0"));
         p.weights[0] = f64::NAN;

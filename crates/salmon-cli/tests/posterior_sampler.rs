@@ -440,11 +440,14 @@ fn unrepresentable_posterior_prior_is_rejected_before_publication() {
             os("1e13"),
         ]);
         assert!(!o.status.success());
-        assert!(
-            stderr(&o).contains("posterior prior too large"),
-            "{}",
-            stderr(&o)
-        );
+        // 1e13 per nucleotide over an effective length in the thousands,
+        // printed in scientific notation
+        let err = stderr(&o);
+        let at = err
+            .find("posterior prior too large for transcript 0: ")
+            .unwrap_or_else(|| panic!("{err}"));
+        let value = err[at..].rsplit(' ').next().unwrap().trim();
+        assert!(value.contains("e16") && value.len() < 30, "{err}");
         assert!(!out.join("aux_info/bootstrap/bootstraps.gz").exists());
     }
 }
