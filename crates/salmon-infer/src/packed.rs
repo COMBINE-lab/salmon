@@ -83,7 +83,9 @@ pub enum PosteriorMethod {
     None,
     /// Non-parametric bootstrap over the equivalence classes.
     Bootstrap { replicates: u32 },
-    /// Collapsed Gibbs sampling.
+    /// Posterior sampling (`--numGibbsSamples`): salmon's non-collapsed,
+    /// data-augmentation Gibbs sampler (rates and fragment allocations drawn
+    /// in turn), or the NUTS engine drawing the same posterior.
     Gibbs { samples: u32 },
 }
 

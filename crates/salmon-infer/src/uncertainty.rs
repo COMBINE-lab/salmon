@@ -1,5 +1,7 @@
 //! Posterior uncertainty: multinomial **bootstrap** (`CollapsedEMOptimizer::gatherBootstraps`)
-//! and the non-collapsed **Gibbs sampler** (`CollapsedGibbsSampler`).
+//! and the non-collapsed **Gibbs sampler** (`CollapsedGibbsSampler`), with the
+//! opt-in blocked-NUTS engine ([`crate::nuts`]) as an alternative way to draw
+//! the same posterior's samples.
 //!
 //! # Why uncertainty at all
 //!
@@ -57,7 +59,12 @@ fn multinomial(total: u64, weights: &[f64], rng: &mut impl Rng) -> Vec<u64> {
 
 /// [`multinomial`] writing into `out` (resized to `weights.len()`), so hot loops
 /// such as the Gibbs rounds can reuse one buffer instead of allocating per class.
-fn multinomial_into(total: u64, weights: &[f64], rng: &mut impl Rng, out: &mut Vec<u64>) {
+pub(crate) fn multinomial_into(
+    total: u64,
+    weights: &[f64],
+    rng: &mut impl Rng,
+    out: &mut Vec<u64>,
+) {
     let n = weights.len();
     out.clear();
     out.resize(n, 0);
@@ -192,12 +199,140 @@ pub fn bootstrap(
         .collect()
 }
 
+/// Which engine draws the posterior samples `--numGibbsSamples` asks for.
+///
+/// Both sample the same posterior (the Gamma/multinomial model of
+/// [`gibbs_sample`]) and write the same output; they differ in how well they
+/// mix and what they cost. See [`crate::nuts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PosteriorSampler {
+    /// salmon's data-augmentation Gibbs sampler ([`gibbs_sample`]). Default.
+    #[default]
+    Gibbs,
+    /// Blocked NUTS-within-Gibbs ([`crate::nuts::nuts_sample`]); needs a
+    /// per-transcript prior of at least [`crate::nuts::NUTS_MIN_PRIOR`].
+    Nuts,
+}
+
+impl PosteriorSampler {
+    /// The name used on the command line and in `meta_info.json`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gibbs => "gibbs",
+            Self::Nuts => "nuts",
+        }
+    }
+
+    /// The thinning factor used when `--thinningFactor` is not given.
+    ///
+    /// Gibbs keeps salmon's 16. A NUTS sweep moves each block a whole
+    /// trajectory, and consecutive sweeps are close to independent even on
+    /// the families where Gibbs mixes worst, so every sweep is kept.
+    pub fn default_thinning(self) -> u32 {
+        match self {
+            Self::Gibbs => 16,
+            Self::Nuts => 1,
+        }
+    }
+
+    /// The smallest per-transcript prior this engine supports (0 = any).
+    pub fn min_prior(self) -> f64 {
+        match self {
+            Self::Gibbs => 0.0,
+            Self::Nuts => crate::nuts::NUTS_MIN_PRIOR,
+        }
+    }
+}
+
+impl std::fmt::Display for PosteriorSampler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Where the Gibbs prior came from, so a configuration an engine cannot
+/// sample can be explained in terms of the options that produced it.
+///
+/// The check itself ([`GibbsOptions::check_sampler_prior`]) reads only the
+/// resolved prior. A direct prior option would add a variant here and set
+/// `prior`/`per_transcript_prior` itself; the check would cover it unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum GibbsPriorSource {
+    /// Plain EM (`--useEM`, or `--meta`, which implies it): a flat 1e-3 per
+    /// transcript.
+    #[default]
+    PlainEm,
+    /// VBEM with a per-transcript prior: `max(1, vbPrior)` per transcript.
+    VbemPerTranscript { vb_prior: f64 },
+    /// VBEM with `--perNucleotidePrior`: `vbPrior · max(1, effLen)` per
+    /// transcript.
+    VbemPerNucleotide { vb_prior: f64 },
+}
+
+/// A posterior-sampling configuration the chosen engine cannot sample
+/// faithfully. Its `Display` is the user-facing explanation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SamplerPriorError {
+    /// the engine asked for
+    pub sampler: PosteriorSampler,
+    /// how the prior was derived
+    pub source: GibbsPriorSource,
+    /// the smallest per-transcript prior the configuration can give
+    pub min_prior: f64,
+    /// the smallest the engine supports
+    pub required: f64,
+}
+
+impl std::fmt::Display for SamplerPriorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let why = "Under a prior that sparse, a transcript without unique fragments has most \
+                   of its posterior mass piled against zero, where Hamiltonian Monte Carlo \
+                   cannot sample it faithfully.";
+        let s = self.sampler;
+        let req = self.required;
+        match self.source {
+            GibbsPriorSource::PlainEm => write!(
+                f,
+                "--posteriorSampler {s} cannot be used with plain EM (--useEM, or --meta, which \
+                 implies it): the posterior samples then use the plain-EM Gibbs prior of {} \
+                 pseudo-fragments per transcript, and {s} supports per-transcript priors of at \
+                 least {req}. {why} Use the default sampler (--posteriorSampler gibbs, or omit \
+                 the flag), or drop --useEM/--meta so the samples use the VBEM prior \
+                 (max(1, --vbPrior) per transcript), which {s} supports.",
+                self.min_prior
+            ),
+            GibbsPriorSource::VbemPerNucleotide { vb_prior } => write!(
+                f,
+                "--posteriorSampler {s} cannot be used with --perNucleotidePrior at --vbPrior \
+                 {vb_prior}: the posterior samples then use a prior of {vb_prior} x max(1, \
+                 effective length) per transcript, so a short transcript (effective length 1 or \
+                 less) gets a prior of only {vb_prior}, below the {req} per transcript that {s} \
+                 supports. {why} Use the default sampler (--posteriorSampler gibbs, or omit the \
+                 flag), or drop --perNucleotidePrior so the samples use the per-transcript VBEM \
+                 prior (max(1, --vbPrior)), which {s} supports. (A per-nucleotide --vbPrior of \
+                 {req} or more would also pass, but it is far stronger than any usual setting \
+                 and changes the point estimate too.)"
+            ),
+            GibbsPriorSource::VbemPerTranscript { .. } => write!(
+                f,
+                "--posteriorSampler {s} needs a Gibbs prior of at least {req} per transcript, \
+                 but this configuration gives {} per transcript. {why} Use the default sampler \
+                 (--posteriorSampler gibbs, or omit the flag).",
+                self.min_prior
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SamplerPriorError {}
+
 /// Gibbs sampling parameters (salmon defaults).
 #[derive(Debug, Clone)]
 pub struct GibbsOptions {
     /// number of posterior samples to draw
     pub num_samples: u32,
-    /// internal thinning rounds between recorded samples (salmon default 16)
+    /// internal thinning rounds between recorded samples (salmon default 16
+    /// for Gibbs; see [`PosteriorSampler::default_thinning`])
     ///
     /// Consecutive states of a Markov chain are highly correlated, so recording
     /// every one would give many samples carrying little independent information.
@@ -207,6 +342,10 @@ pub struct GibbsOptions {
     pub prior: f64,
     /// whether the prior is per-transcript (else scaled by effective length)
     pub per_transcript_prior: bool,
+    /// the engine that draws the samples
+    pub sampler: PosteriorSampler,
+    /// how `prior` was derived (for explaining a rejected configuration)
+    pub prior_source: GibbsPriorSource,
 }
 
 impl Default for GibbsOptions {
@@ -216,6 +355,8 @@ impl Default for GibbsOptions {
             thinning: 16,
             prior: 1e-3,
             per_transcript_prior: true,
+            sampler: PosteriorSampler::Gibbs,
+            prior_source: GibbsPriorSource::PlainEm,
         }
     }
 }
@@ -225,23 +366,134 @@ impl GibbsOptions {
     /// per-transcript `max(1.0, vbPrior)`, or `vbPrior` per nucleotide under
     /// `--perNucleotidePrior` (a VBEM option) to match the point estimate; with
     /// plain EM a flat 1e-3 per transcript. Every driver builds its options here,
-    /// so the rule cannot drift between them again.
+    /// so the rule cannot drift between them again. The engine defaults to
+    /// Gibbs; see [`with_sampler`](Self::with_sampler).
     pub fn for_em(em: &crate::EmOptions, num_samples: u32, thinning: u32) -> Self {
         let per_nucleotide = em.use_vbem && em.per_nucleotide_prior;
-        let prior = if per_nucleotide {
-            em.vb_prior
+        let (prior, prior_source) = if per_nucleotide {
+            (
+                em.vb_prior,
+                GibbsPriorSource::VbemPerNucleotide {
+                    vb_prior: em.vb_prior,
+                },
+            )
         } else if em.use_vbem {
-            em.vb_prior.max(1.0)
+            (
+                em.vb_prior.max(1.0),
+                GibbsPriorSource::VbemPerTranscript {
+                    vb_prior: em.vb_prior,
+                },
+            )
         } else {
-            1e-3
+            (1e-3, GibbsPriorSource::PlainEm)
         };
         Self {
             num_samples,
             thinning,
             prior,
             per_transcript_prior: !per_nucleotide,
+            sampler: PosteriorSampler::Gibbs,
+            prior_source,
         }
     }
+
+    /// The same options drawn with `sampler`.
+    pub fn with_sampler(mut self, sampler: PosteriorSampler) -> Self {
+        self.sampler = sampler;
+        self
+    }
+
+    /// The smallest prior this configuration can give any transcript. A
+    /// per-nucleotide prior is `prior · max(1, effLen)`, so its floor (an
+    /// effective length of 1 or less) is `prior` itself.
+    pub fn min_transcript_prior(&self) -> f64 {
+        self.prior
+    }
+
+    /// Each transcript's prior (per-transcript: constant; per-nucleotide:
+    /// `prior · max(1, effLen)`).
+    ///
+    /// The per-nucleotide form makes the prior's strength proportional to how
+    /// much sequence a transcript offers, so it does not dominate short
+    /// transcripts.
+    pub fn prior_alphas(&self, eff_lens: &[f64], num_txps: usize) -> Vec<f64> {
+        (0..num_txps)
+            .map(|i| {
+                if self.per_transcript_prior {
+                    self.prior
+                } else {
+                    self.prior * eff_lens[i].max(1.0)
+                }
+            })
+            .collect()
+    }
+
+    /// Whether the chosen engine can sample this configuration's prior:
+    /// `Err` (with the explanation to show the user) when some transcript
+    /// could get a prior below [`PosteriorSampler::min_prior`]. Reads only the
+    /// resolved prior, so every way of setting it is covered.
+    pub fn check_sampler_prior(&self) -> Result<(), SamplerPriorError> {
+        let required = self.sampler.min_prior();
+        let min_prior = self.min_transcript_prior();
+        if min_prior >= required {
+            Ok(())
+        } else {
+            Err(SamplerPriorError {
+                sampler: self.sampler,
+                source: self.prior_source,
+                min_prior,
+                required,
+            })
+        }
+    }
+}
+
+/// What a posterior-sampling run did, for logging and `meta_info.json`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SamplerReport {
+    /// the engine that drew the samples
+    pub sampler: PosteriorSampler,
+    /// samples drawn
+    pub num_samples: u32,
+    /// rounds (Gibbs) or sweeps (NUTS) between recorded samples
+    pub thinning: u32,
+    /// the smallest per-transcript prior of the configuration
+    pub min_transcript_prior: f64,
+    /// NUTS diagnostics (`None` for Gibbs)
+    pub nuts: Option<crate::nuts::NutsStats>,
+}
+
+/// Draw `opts.num_samples` posterior samples with `opts.sampler`: the Gibbs
+/// sampler ([`gibbs_sample`], from `init_alphas`) or the NUTS engine
+/// ([`crate::nuts::nuts_sample`], which starts from its own mode search).
+/// Both return the same layout.
+///
+/// # Panics
+///
+/// Under NUTS, if the prior is below the engine's floor; validate with
+/// [`GibbsOptions::check_sampler_prior`] first.
+pub fn posterior_sample(
+    p: &PackedEqClasses,
+    eff_lens: &[f64],
+    init_alphas: &[f64],
+    opts: &GibbsOptions,
+    seed: u64,
+) -> (Vec<Vec<f64>>, SamplerReport) {
+    let (samples, nuts) = match opts.sampler {
+        PosteriorSampler::Gibbs => (gibbs_sample(p, eff_lens, init_alphas, opts, seed), None),
+        PosteriorSampler::Nuts => {
+            let (s, st) = crate::nuts::nuts_sample(p, eff_lens, opts, seed);
+            (s, Some(st))
+        }
+    };
+    let report = SamplerReport {
+        sampler: opts.sampler,
+        num_samples: opts.num_samples,
+        thinning: opts.thinning,
+        min_transcript_prior: opts.min_transcript_prior(),
+        nuts,
+    };
+    (samples, report)
 }
 
 /// salmon's Gibbs rate parameter `beta`.
@@ -256,7 +508,7 @@ const GIBBS_CLASS_BLOCK: usize = 2048;
 
 /// The RNG for one block of one round of one chain (splitmix64 finalizer, so
 /// neighbouring indices land on unrelated seeds).
-fn block_rng(chain_seed: u64, round: u64, block: u64) -> Pcg64Mcg {
+pub(crate) fn block_rng(chain_seed: u64, round: u64, block: u64) -> Pcg64Mcg {
     let mut z = chain_seed
         ^ round.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ block.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
@@ -506,18 +758,7 @@ pub fn gibbs_sample(
         .collect();
 
     // Per-transcript prior (per-txp = constant; per-nucleotide = prior·max(1,effLen)).
-    //
-    // The per-nucleotide form makes the prior's strength proportional to how much
-    // sequence a transcript offers, so it does not dominate short transcripts.
-    let prior_alphas: Vec<f64> = (0..num_txps)
-        .map(|i| {
-            if opts.per_transcript_prior {
-                opts.prior
-            } else {
-                opts.prior * eff_lens[i].max(1.0)
-            }
-        })
-        .collect();
+    let prior_alphas = opts.prior_alphas(eff_lens, num_txps);
 
     // Initial counts (0 for inactive transcripts).
     let mut init = init_alphas.to_vec();
