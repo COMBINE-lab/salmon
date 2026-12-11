@@ -1656,6 +1656,7 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
         long_read_redirect();
     }
     check_quant_args(&args)?;
+    check_table_paths(&args)?;
     let nthreads = init_thread_pool(args.threads)?;
     let gene_map = load_gene_map(args.gene_map.clone(), args.ignore_tx_version)?;
     check_removed_online_flags(&args)?;
@@ -1697,6 +1698,53 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
         keep_rad: args.keep_rad,
     };
     rad_source::run(source, &inf, &args.output, &placement, gene_map.as_ref())
+}
+
+/// The rerun cleanup unlinks these two entries even before reading the input.
+/// Compare both directory entries (including symlinks) and resolved files.
+/// This check assumes one writer and a stable directory during the run.
+fn check_table_paths(args: &QuantArgs) -> Result<()> {
+    fn entry(p: &std::path::Path) -> std::io::Result<PathBuf> {
+        let absolute = std::path::absolute(p)?;
+        if let (Some(dir), Some(name)) = (absolute.parent(), absolute.file_name()) {
+            if let Ok(real) = dir.canonicalize() {
+                return Ok(real.join(name));
+            }
+        }
+        Ok(absolute)
+    }
+    let tables = ["quant.sf", "quant.genes.sf"].map(|name| args.output.join(name));
+    let targets: Vec<_> = tables
+        .iter()
+        .map(|table| Ok::<_, std::io::Error>((entry(table)?, table.canonicalize().ok())))
+        .collect::<std::io::Result<_>>()?;
+    let paths = args
+        .mates1
+        .iter()
+        .chain(&args.mates2)
+        .chain(&args.unmated)
+        .chain(&args.alignments)
+        .chain(&args.rad)
+        .chain(&args.targets)
+        .chain(&args.annotation)
+        .chain(&args.genome)
+        .chain(&args.gene_map)
+        .chain(&args.thread_policy)
+        .chain(&args.write_rad)
+        .chain(&args.write_mappings)
+        .chain(&args.write_bam);
+    for path in paths {
+        let name = entry(path)?;
+        let real = path.canonicalize().ok();
+        for (table, (other, resolved)) in tables.iter().zip(&targets) {
+            anyhow::ensure!(
+                name != *other && !(real.is_some() && real == *resolved),
+                "{} conflicts with the output table {}. Choose a different path or output directory.",
+                path.display(), table.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Reject the flag combinations that are wrong whatever the input mode, and

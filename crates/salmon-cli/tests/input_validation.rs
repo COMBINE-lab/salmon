@@ -1368,3 +1368,33 @@ fn index_refuses_its_own_cleaned_fasta_and_cleans_up_on_failure() {
     assert!(!o.status.success());
     assert!(!out.join("cleaned_refs.fa").exists());
 }
+
+#[test]
+fn a_table_collision_fails_before_either_table_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path();
+    let first = out.join("quant.sf");
+    let second = out.join("quant.genes.sf");
+    std::fs::write(&first, "previous").unwrap();
+    std::fs::write(&second, "input").unwrap();
+    let check = |input: &Path| {
+        let o = run(&[
+            os("quant"),
+            os("--rad"),
+            input.as_os_str(),
+            os("-o"),
+            out.as_os_str(),
+        ]);
+        assert!(!o.status.success());
+        assert!(String::from_utf8_lossy(&o.stderr).contains("conflicts with the output table"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"previous");
+        assert_eq!(std::fs::read(&second).unwrap(), b"input");
+    };
+    check(&second);
+    #[cfg(unix)]
+    {
+        let link = out.join("alias.rad");
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        check(&link);
+    }
+}
