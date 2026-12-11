@@ -88,21 +88,8 @@ pub fn write_mapping_outputs(
         index_name_hash512: res.index_name_hash512.clone(),
         index_decoy_seq_hash: res.index_decoy_seq_hash.clone(),
         index_decoy_name_hash: res.index_decoy_name_hash.clone(),
-        // Valid targets = all non-decoy references (transcripts, including the
-        // sub-k shorts we report with 0 counts); decoys are the explicit block.
-        // Legacy indices (decoys present, `num_decoys` unrecorded) fall back to
-        // the old suffix interpretation.
-        num_valid_targets: if res.num_decoys > 0 {
-            res.names.len().saturating_sub(res.num_decoys)
-        } else {
-            res.first_decoy_index.unwrap_or(res.names.len())
-        },
-        num_decoy_targets: if res.num_decoys > 0 {
-            res.num_decoys
-        } else {
-            res.first_decoy_index
-                .map_or(0, |fdi| res.names.len().saturating_sub(fdi))
-        },
+        num_valid_targets: rows.len(),
+        num_decoy_targets: res.names.len() - rows.len(),
         // The classes are built (and dumped) by the quantification pass.
         num_eq_classes: 0,
         serialized_eq_classes: false,
