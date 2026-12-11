@@ -51,7 +51,7 @@ In 2.13.0 and earlier, running salmon into a directory that already held results
 
 Now:
 - salmon writes its automatic RAD in a private `intermediate_rad.staging-*` directory and renames it into place only when the run keeps it, so nothing from an earlier run is touched on failure;
-- a path that collides with an output table is rejected before anything is removed;
+- a named input or side-output path that collides with an output table or JSON record, or lies inside an output subdirectory salmon fills itself (`aux_info`, `logs`, `libParams`), is rejected before anything is removed, including through symlinks and parent directories that do not exist yet;
 - temporaries are created under a per-process name (`<file>.tmp.<pid>`) and never overwrite an existing file. A killed run can leave one behind; it is safe to delete.
 
 Within the output writer, `cmd_info.json` is written first and `aux_info/meta_info.json` last, both through a temporary name. A run whose supporting outputs fail (replicates, bias dumps, the command record) therefore leaves no new `meta_info.json`. Two limits remain:
@@ -107,7 +107,9 @@ inf.gc_bias = true;
 let mapped = salmon_quant::map_to_rad(&map, &inf, &rad)?;
 // Stopping here? Write the mapping-only metadata yourself:
 // salmon_quant::write_mapping_outputs(&map, &inf, &mapped)?;
-let run = QuantRun::new(RunInput::Reads(map.invocation()), out_dir);
+let mut run = QuantRun::new(RunInput::Reads(map.invocation()), out_dir);
+// Sequence and GC bias read the reference bases; hand over the index's.
+run.ref_seqs = Some(salmon_index::load_ref_seqs(&map.index_dir)?);
 let res = salmon_align::quantify_rad(&inf, &run, &rad)?; // writes the output directory
 ```
 
