@@ -506,6 +506,12 @@ pub struct SamplerReport {
     pub nuts: Option<crate::nuts::NutsStats>,
 }
 
+/// Exclusive upper bound on a transcript's prior mass for the posterior
+/// samplers: 2^53. From there on a unit count increment can disappear in an
+/// `f64`, so the samples could no longer reflect the data.
+/// [`try_posterior_sample`] refuses a prior that reaches it.
+pub const POSTERIOR_PRIOR_LIMIT: f64 = (1u64 << 53) as f64;
+
 /// Checked entry point for the CLI and callers with external packed inputs.
 /// The low-level kernels assume valid dimensions and sampler-ready raw weights.
 /// Reject positive-count classes without usable mass: the two kernels use
@@ -572,8 +578,7 @@ pub fn try_posterior_sample(
             } else {
                 opts.prior * len.max(1.0)
             };
-            // At this magnitude a unit count increment can disappear in f64.
-            if !a.is_finite() || a >= (1u64 << 53) as f64 {
+            if !a.is_finite() || a >= POSTERIOR_PRIOR_LIMIT {
                 return Err(format!("posterior prior too large for transcript {t}: {a}"));
             }
         }

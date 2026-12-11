@@ -376,6 +376,48 @@ fn nuts_runs_in_reads_mode() {
     assert_eq!(replicate_values(&out).len(), 5 * 2);
 }
 
+/// An explicit `--gibbsPrior` no engine can represent is refused with the
+/// other argument checks: before the input is opened (it does not exist here)
+/// and before the output directory is created.
+#[test]
+fn unrepresentable_explicit_prior_is_rejected_before_any_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("does_not_exist");
+    let inputs: [Vec<&std::ffi::OsStr>; 3] = [
+        vec![os("-i"), missing.as_os_str(), os("-r"), missing.as_os_str()],
+        vec![os("-a"), missing.as_os_str()],
+        vec![os("--rad"), missing.as_os_str()],
+    ];
+    for input in &inputs {
+        for engine in ["gibbs", "nuts"] {
+            let out = dir.path().join("out");
+            let mut v = vec![os("-l"), os("A")];
+            v.extend(input.iter().copied());
+            v.extend([
+                os("-o"),
+                out.as_os_str(),
+                os("--posteriorSampler"),
+                os(engine),
+                os("--numGibbsSamples"),
+                os("2"),
+                os("--gibbsPrior"),
+                os("1e308"),
+            ]);
+            let o = quant(&v);
+            assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+            assert!(
+                stderr(&o).contains("--gibbsPrior 1e308 is too large"),
+                "{}",
+                stderr(&o)
+            );
+            assert!(!out.exists(), "work started before the prior was checked");
+        }
+    }
+}
+
+/// A per-nucleotide prior reaches the same limit through the effective
+/// lengths, which only the quantification pass knows: the checked dispatch
+/// refuses it there, and no replicate file is published.
 #[test]
 fn unrepresentable_posterior_prior_is_rejected_before_publication() {
     let dir = tempfile::tempdir().unwrap();
@@ -393,8 +435,9 @@ fn unrepresentable_posterior_prior_is_rejected_before_publication() {
             os(engine),
             os("--numGibbsSamples"),
             os("2"),
-            os("--gibbsPrior"),
-            os("1e308"),
+            os("--perNucleotidePrior"),
+            os("--vbPrior"),
+            os("1e13"),
         ]);
         assert!(!o.status.success());
         assert!(

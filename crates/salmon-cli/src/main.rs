@@ -37,7 +37,10 @@ mod rad_source;
 
 use salmon_align::{BamInput, ExplicitFldArgs, FldPolicy, GenomeProjectOptions, InferenceOptions};
 use salmon_index::{build as build_index, IndexBuildOptions};
-use salmon_quant::{ChunkCodec, EmAccel, EmStop, MapOptions, PosteriorSampler, ProgressCounters};
+use salmon_quant::{
+    ChunkCodec, EmAccel, EmStop, MapOptions, PosteriorSampler, ProgressCounters,
+    POSTERIOR_PRIOR_LIMIT,
+};
 
 use rad_source::{RadPlacement, RadSource};
 
@@ -2110,6 +2113,22 @@ fn check_quant_args(args: &QuantArgs) -> Result<()> {
         );
     }
 
+    // A prior this large cannot be sampled by either engine: one fragment no
+    // longer changes a transcript's mass in double precision. The value is on
+    // the command line, so refuse it here, before any input is opened. (The
+    // sampler's own check stays: a per-nucleotide prior reaches the same limit
+    // through the effective lengths, which are not known yet.)
+    if let Some(p) = args.gibbs_prior {
+        if !p.is_finite() || p >= POSTERIOR_PRIOR_LIMIT {
+            anyhow::bail!(
+                "--gibbsPrior {p:e} is too large: the prior of the posterior samples must be \
+                 below 2^53 (about 9.007e15) pseudo-fragments per transcript. From there on, \
+                 adding a fragment to a transcript's mass no longer changes it in double \
+                 precision, so the samples could not reflect the data."
+            );
+        }
+    }
+
     // `--noLengthCorrection` / `--noEffectiveLengthCorrection` and bias
     // correction cannot both apply: every driver computes `bias_on` only under
     // the default length correction, so the bias request was silently
@@ -3467,6 +3486,31 @@ mod tests {
         let e = nuts(&["--gibbsPrior", "0.1"]).unwrap_err();
         assert!(e.to_string().contains("--gibbsPrior 0.1"), "{e}");
         assert!(check(&["--numGibbsSamples", "10", "--useEM", "--gibbsPrior", "0.1"]).is_ok());
+    }
+
+    /// An explicit `--gibbsPrior` no sampler can represent is an argument
+    /// error, whatever else the run asks for; the largest value below the
+    /// limit is not.
+    #[test]
+    fn gibbs_prior_at_or_above_the_f64_integer_limit_is_refused() {
+        let check = |extra: &[&str]| check_quant_args(&quant_args(extra).unwrap());
+        for p in ["1e308", "9007199254740992", "1e16"] {
+            let e = check(&["--numGibbsSamples", "2", "--gibbsPrior", p]).unwrap_err();
+            assert!(e.to_string().contains("--gibbsPrior"), "{e}");
+            assert!(e.to_string().contains("2^53"), "{e}");
+            assert!(e.to_string().len() < 400, "{e}");
+            // refused on its face, with or without samples to draw
+            assert!(check(&["--gibbsPrior", p]).is_err());
+        }
+        assert!(check(&["--gibbsPrior", "1e308"])
+            .unwrap_err()
+            .to_string()
+            .contains("--gibbsPrior 1e308 "));
+        assert!(check(&["--numGibbsSamples", "2", "--gibbsPrior", "9007199254740991"]).is_ok());
+        assert!(check(&["--numGibbsSamples", "2", "--gibbsPrior", "0.5"]).is_ok());
+        // non-finite values never get this far
+        assert!(quant_args(&["--gibbsPrior", "inf"]).is_err());
+        assert!(quant_args(&["--gibbsPrior", "NaN"]).is_err());
     }
 
     /// The per-mode exceptions are few and deliberate: each mode switches off

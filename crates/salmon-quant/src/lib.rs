@@ -54,6 +54,7 @@ use salmon_core::{LibraryFormat, PhaseTimer, ReadType};
 use salmon_index::{RefseqLoad, SalmonIndex};
 pub use salmon_infer::{
     BootstrapMode, EmAccel, EmOptions, EmStop, GibbsOptions, PosteriorSampler, SamplerPriorError,
+    POSTERIOR_PRIOR_LIMIT,
 };
 use salmon_map::MapConfig;
 use salmon_model::{FragmentLengthDistribution, LibraryTypeDetector};
