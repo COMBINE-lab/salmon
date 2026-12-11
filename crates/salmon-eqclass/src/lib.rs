@@ -628,8 +628,7 @@ pub fn write_eq_classes(
             writeln!(w, "\t{count}")?;
         }
     }
-    w.finish()?;
-    Ok(())
+    w.finish()?.flush()
 }
 
 /// One placement of a NAIVE fragment signature: a transcript plus enough
