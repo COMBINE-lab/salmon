@@ -254,8 +254,8 @@ impl std::fmt::Display for PosteriorSampler {
 /// sample can be explained in terms of the options that produced it.
 ///
 /// The check itself ([`GibbsOptions::check_sampler_prior`]) reads only the
-/// resolved prior. A direct prior option would add a variant here and set
-/// `prior`/`per_transcript_prior` itself; the check would cover it unchanged.
+/// resolved prior, so it covers an explicit `--gibbsPrior`
+/// ([`GibbsOptions::with_prior`]) the same way as the automatic rules.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum GibbsPriorSource {
     /// Plain EM (`--useEM`, or `--meta`, which implies it): a flat 1e-3 per
@@ -267,6 +267,9 @@ pub enum GibbsPriorSource {
     /// VBEM with `--perNucleotidePrior`: `vbPrior · max(1, effLen)` per
     /// transcript.
     VbemPerNucleotide { vb_prior: f64 },
+    /// Set directly with `--gibbsPrior`: a flat per-transcript prior, whatever
+    /// the optimizer.
+    Explicit,
 }
 
 /// A posterior-sampling configuration the chosen engine cannot sample
@@ -297,8 +300,9 @@ impl std::fmt::Display for SamplerPriorError {
                  implies it): the posterior samples then use the plain-EM Gibbs prior of {} \
                  pseudo-fragments per transcript, and {s} supports per-transcript priors of at \
                  least {req}. {why} Use the default sampler (--posteriorSampler gibbs, or omit \
-                 the flag), or drop --useEM/--meta so the samples use the VBEM prior \
-                 (max(1, --vbPrior) per transcript), which {s} supports.",
+                 the flag), set the samples' prior directly with --gibbsPrior {req} or \
+                 more (the point estimate still uses plain EM), or drop --useEM/--meta so the \
+                 samples use the VBEM prior (max(1, --vbPrior) per transcript).",
                 self.min_prior
             ),
             GibbsPriorSource::VbemPerNucleotide { vb_prior } => write!(
@@ -308,16 +312,24 @@ impl std::fmt::Display for SamplerPriorError {
                  effective length) per transcript, so a short transcript (effective length 1 or \
                  less) gets a prior of only {vb_prior}, below the {req} per transcript that {s} \
                  supports. {why} Use the default sampler (--posteriorSampler gibbs, or omit the \
-                 flag), or drop --perNucleotidePrior so the samples use the per-transcript VBEM \
-                 prior (max(1, --vbPrior)), which {s} supports. (A per-nucleotide --vbPrior of \
-                 {req} or more would also pass, but it is far stronger than any usual setting \
-                 and changes the point estimate too.)"
+                 flag), set the samples' prior directly with --gibbsPrior {req} or more \
+                 (a flat per-transcript prior; the point estimate keeps its per-nucleotide \
+                 prior), or drop --perNucleotidePrior so the samples use the per-transcript \
+                 VBEM prior (max(1, --vbPrior))."
             ),
             GibbsPriorSource::VbemPerTranscript { .. } => write!(
                 f,
                 "--posteriorSampler {s} needs a Gibbs prior of at least {req} per transcript, \
                  but this configuration gives {} per transcript. {why} Use the default sampler \
-                 (--posteriorSampler gibbs, or omit the flag).",
+                 (--posteriorSampler gibbs, or omit the flag), or --gibbsPrior {req} or more.",
+                self.min_prior
+            ),
+            GibbsPriorSource::Explicit => write!(
+                f,
+                "--posteriorSampler {s} cannot be used with --gibbsPrior {}: {s} supports \
+                 per-transcript priors of at least {req}. {why} Use --gibbsPrior {req} or more, \
+                 or the default sampler (--posteriorSampler gibbs, or omit the flag), which \
+                 samples any positive prior.",
                 self.min_prior
             ),
         }
@@ -395,6 +407,18 @@ impl GibbsOptions {
             sampler: PosteriorSampler::Gibbs,
             prior_source,
         }
+    }
+
+    /// The same options with the prior set directly (`--gibbsPrior`): a flat
+    /// `prior` per transcript, replacing whatever [`for_em`](Self::for_em)
+    /// derived from the optimizer. `None` keeps the derived prior.
+    pub fn with_prior(mut self, prior: Option<f64>) -> Self {
+        if let Some(p) = prior {
+            self.prior = p;
+            self.per_transcript_prior = true;
+            self.prior_source = GibbsPriorSource::Explicit;
+        }
+        self
     }
 
     /// The same options drawn with `sampler`.

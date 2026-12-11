@@ -592,6 +592,48 @@ fn sampler_prior_checks() {
         nuts(&em(false, 1.0, true)).unwrap_err().source,
         GibbsPriorSource::PlainEm
     );
+    // --gibbsPrior replaces the derived prior: it is named in the error when
+    // below the floor, and lets nuts run under plain EM or per-nucleotide
+    let with = |e: &EmOptions, p: f64| {
+        GibbsOptions::for_em(e, 10, 1)
+            .with_prior(Some(p))
+            .with_sampler(PosteriorSampler::Nuts)
+            .check_sampler_prior()
+    };
+    for e in [
+        em(false, 0.01, false),
+        em(true, 1e-5, true),
+        em(true, 0.01, false),
+    ] {
+        assert!(with(&e, NUTS_MIN_PRIOR).is_ok());
+        let err = with(&e, 0.25).unwrap_err();
+        assert_eq!(err.source, GibbsPriorSource::Explicit);
+        let msg = err.to_string();
+        for want in [
+            "--gibbsPrior 0.25",
+            "at least 0.5",
+            "--gibbsPrior 0.5 or more",
+        ] {
+            assert!(msg.contains(want), "missing {want:?} in: {msg}");
+        }
+    }
+    // the plain-EM and per-nucleotide messages point at --gibbsPrior too
+    assert!(nuts(&em(false, 0.01, false))
+        .unwrap_err()
+        .to_string()
+        .contains("--gibbsPrior 0.5"));
+    assert!(nuts(&em(true, 1e-5, true))
+        .unwrap_err()
+        .to_string()
+        .contains("--gibbsPrior 0.5"));
+    // an explicit prior is flat per transcript, even under --perNucleotidePrior
+    let g = GibbsOptions::for_em(&em(true, 1e-5, true), 10, 16).with_prior(Some(0.7));
+    assert!(g.per_transcript_prior);
+    assert_eq!(g.prior, 0.7);
+    assert_eq!(g.min_transcript_prior(), 0.7);
+    // None leaves the derived prior alone
+    let g = GibbsOptions::for_em(&em(false, 0.01, false), 10, 16).with_prior(None);
+    assert_eq!((g.prior, g.prior_source), (1e-3, GibbsPriorSource::PlainEm));
     // Gibbs takes any prior
     for e in [em(false, 0.01, false), em(true, 1e-5, true)] {
         assert!(GibbsOptions::for_em(&e, 10, 16)

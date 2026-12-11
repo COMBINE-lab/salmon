@@ -802,6 +802,16 @@ struct QuantArgs {
     // Option-typed so passing it without --numGibbsSamples can be reported.
     #[arg(long = "posteriorSampler", value_enum)]
     posterior_sampler: Option<PosteriorSamplerArg>,
+    /// Prior for the --numGibbsSamples posterior samples, in pseudo-fragments
+    /// per transcript (with either --posteriorSampler) [default: max(1,
+    /// --vbPrior) per transcript with VBEM, --vbPrior per nucleotide with
+    /// --perNucleotidePrior, 0.001 per transcript with --useEM/--meta]. Changes
+    /// only the samples, not the point estimate in quant.sf. Larger values
+    /// spread more of each ambiguous fragment's mass onto transcripts with
+    /// little unique evidence; very small values let a transcript the sampler
+    /// sets to zero stay there. nuts needs 0.5 or more.
+    #[arg(long = "gibbsPrior", value_name = "F", value_parser = parse_positive_f64)]
+    gibbs_prior: Option<f64>,
     /// (Long reads) Oxford Nanopore model — not supported; use oarfish instead.
     #[arg(long = "ont")]
     ont: bool,
@@ -1476,6 +1486,7 @@ fn inference_options(args: &QuantArgs) -> InferenceOptions {
     inf.posterior_sampler = args
         .posterior_sampler
         .map_or(PosteriorSampler::Gibbs, Into::into);
+    inf.gibbs_prior = args.gibbs_prior;
     inf.dump_eq = args.dump_eq;
     inf.dump_eq_weights = args.dump_eq_weights;
     inf.sig_digits = args.sig_digits;
@@ -1760,6 +1771,14 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
 /// Name the posterior-sampler flags that have nothing to act on, whatever the
 /// input mode.
 fn warn_inert_sampler_flags(args: &QuantArgs) {
+    if args.gibbs_prior.is_some() && args.num_gibbs_samples == 0 {
+        warn_inert_in_mode(
+            "a run without Gibbs sampling",
+            Some(("sets", "set")),
+            "the prior of the Gibbs samples, which needs --numGibbsSamples",
+            &[("--gibbsPrior", true)],
+        );
+    }
     if args.posterior_sampler.is_some() && args.num_gibbs_samples == 0 {
         warn_inert_in_mode(
             "a run without Gibbs sampling",
@@ -3317,8 +3336,14 @@ mod tests {
         assert_eq!(q.thinning(), PosteriorSampler::Nuts.default_thinning());
         assert_eq!(q.gibbs_options().thinning, 1);
         assert_eq!(q.gibbs_options().sampler, PosteriorSampler::Nuts);
+        assert_eq!(q.gibbs_prior, None);
         assert!(!q.em.use_vbem);
         assert_eq!(q.range_factorization_bins, 0);
+        let args = quant_args(&["--numGibbsSamples", "23", "--gibbsPrior", "0.75"]).unwrap();
+        let q = inference_options(&args);
+        assert_eq!(q.gibbs_prior, Some(0.75));
+        assert_eq!(q.gibbs_options().prior, 0.75);
+        assert!(q.gibbs_options().per_transcript_prior);
         let mut argv = vec![
             "salmon", "quant", "-i", "idx", "-l", "ISR", "-r", "r.fq", "-o", "out",
         ];
@@ -3373,6 +3398,7 @@ mod tests {
         assert_eq!(q.thinning_factor, d.thinning_factor);
         assert_eq!(q.thinning(), 16);
         assert_eq!(q.posterior_sampler, d.posterior_sampler);
+        assert_eq!(q.gibbs_prior, d.gibbs_prior);
         assert_eq!(
             (q.dump_eq, q.dump_eq_weights),
             (d.dump_eq, d.dump_eq_weights)
@@ -3406,6 +3432,14 @@ mod tests {
         // Gibbs samples any prior
         assert!(check(&["--numGibbsSamples", "10", "--useEM"]).is_ok());
         assert!(check(&["--numGibbsSamples", "10", "--perNucleotidePrior"]).is_ok());
+        // --gibbsPrior replaces the derived prior for the check too: it lets nuts
+        // run under plain EM or a per-nucleotide prior, and is itself held to
+        // the floor (Gibbs samples any positive prior).
+        assert!(nuts(&["--useEM", "--gibbsPrior", "0.5"]).is_ok());
+        assert!(nuts(&["--perNucleotidePrior", "--gibbsPrior", "1.0"]).is_ok());
+        let e = nuts(&["--gibbsPrior", "0.1"]).unwrap_err();
+        assert!(e.to_string().contains("--gibbsPrior 0.1"), "{e}");
+        assert!(check(&["--numGibbsSamples", "10", "--useEM", "--gibbsPrior", "0.1"]).is_ok());
     }
 
     /// The per-mode exceptions are few and deliberate: each mode switches off

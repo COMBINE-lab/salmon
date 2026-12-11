@@ -193,6 +193,10 @@ pub struct InferenceOptions {
     /// the engine that draws the `num_gibbs_samples` posterior samples
     /// (`--posteriorSampler`, default Gibbs)
     pub posterior_sampler: salmon_infer::PosteriorSampler,
+    /// per-transcript prior for the posterior samples (`--gibbsPrior`), when
+    /// one was given; `None` derives it from the optimizer
+    /// ([`salmon_infer::GibbsOptions::for_em`])
+    pub gibbs_prior: Option<f64>,
     /// `--dumpEq`: write `aux_info/eq_classes.txt.gz`, the equivalence classes
     /// the EM consumed, collapsed by transcript set. The classes are built by
     /// the quantification pass; a pass that only produces a RAD has none.
@@ -244,6 +248,7 @@ impl InferenceOptions {
             num_gibbs_samples: 0,
             thinning_factor: None,
             posterior_sampler: salmon_infer::PosteriorSampler::Gibbs,
+            gibbs_prior: None,
             dump_eq: false,
             dump_eq_weights: false,
             sig_digits: 3,
@@ -273,6 +278,7 @@ impl InferenceOptions {
     /// reads the same configuration [`quantify_rad`](crate::quantify_rad) samples with.
     pub fn gibbs_options(&self) -> salmon_infer::GibbsOptions {
         salmon_infer::GibbsOptions::for_em(&self.em, self.num_gibbs_samples, self.thinning())
+            .with_prior(self.gibbs_prior)
             .with_sampler(self.posterior_sampler)
     }
 

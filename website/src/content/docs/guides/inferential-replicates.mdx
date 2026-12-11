@@ -160,10 +160,65 @@ explaining why:
 - `--perNucleotidePrior`, whose prior is `--vbPrior` × max(1, effective length)
   and so only `--vbPrior` for the shortest transcripts (1e-5 by default).
 
-Use the default `--posteriorSampler gibbs` with those settings, or drop the
-flag that lowers the prior. `meta_info.json` records the engine and, for NUTS,
+Use the default `--posteriorSampler gibbs` with those settings, set the
+samples' prior directly with `--gibbsPrior 0.5` or more (see
+[below](#prior-of-the-gibbs-samples)), or drop the flag that lowers the prior.
+`meta_info.json` records the engine and, for NUTS,
 how its updates went (`posterior_sampler`; see the
 [output format](../../reference/output-formats/#posterior_sampler--gibbs-sample-engine)).
+
+## Prior of the Gibbs samples
+
+The Gibbs samples (from either engine) are draws from a posterior, and that
+posterior has a prior: a number of pseudo-fragments given to every transcript
+before any reads are seen. It changes only the samples; the point estimate in
+`quant.sf` keeps its own prior (`--vbPrior`). By default salmon derives it from
+the optimizer:
+
+| Optimizer | Prior of the Gibbs samples |
+|---|---|
+| VBEM (default) | `max(1, --vbPrior)` per transcript, so 1 at the default `--vbPrior` |
+| VBEM with `--perNucleotidePrior` | `--vbPrior` × max(1, effective length): about 0.02 for a 2 kb transcript at the default 1e-5 |
+| plain EM (`--useEM`, `--meta`) | 0.001 per transcript |
+
+`--gibbsPrior <F>` replaces that with a flat `F` per transcript, whatever the
+optimizer.
+
+**The trade-off.** The prior matters mostly where the reads cannot tell
+transcripts apart. Suppose a transcript has `u` unique fragments and a sibling
+with none shares the rest of its fragments. The posterior gives the sibling
+about `F / (u + 2F)` of the shared fragments: 8% at `F = 1` and `u = 10`, under
+1% at `F = 0.1`.
+
+- **A large prior (1)** spreads ambiguous fragments onto transcripts with little
+  unique evidence. With a large annotation, where most transcripts are not
+  expressed, the samples move mass off expressed transcripts. On a 10M-fragment
+  simulation against GENCODE (670,000 transcripts), the samples put about 16% of
+  fragments on transcripts that were absent, and the sample mean of a typical
+  transcript with 100–1,000 true fragments was 0.79 of its point estimate.
+- **A very small prior (0.001)** has the opposite problem, in the sampler rather
+  than in the posterior. A transcript at zero draws so small a rate that it
+  almost never wins a fragment back, so it stays at zero. In the same
+  simulation, the 6,035 truly expressed transcripts that plain EM set to zero
+  were exactly zero in 98% of samples: no spread at all, although their
+  abundance is uncertain.
+
+The defaults are salmon's long-standing ones. In our simulated two-group
+experiments the prior of 1 gave edgeR the most power, while smaller priors
+(around 0.03) helped swish at low depth; it remains the default while other
+values are evaluated. Use
+`--gibbsPrior` to choose explicitly. For example, set the same prior under
+`--useEM` as under VBEM, or allow `--posteriorSampler nuts` under `--useEM`
+(which needs 0.5 or more):
+
+```sh
+salmon quant -i salmon_index -l A -1 r1.fq.gz -2 r2.fq.gz -p 16 \
+  --useEM --numGibbsSamples 30 --posteriorSampler nuts --gibbsPrior 0.5 \
+  -o out
+```
+
+`meta_info.json` records the smallest per-transcript prior used
+(`posterior_sampler.min_transcript_prior`).
 
 ## What replicates do not measure
 
