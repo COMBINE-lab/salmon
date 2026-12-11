@@ -198,6 +198,9 @@ pub fn project_genome_bam_to_rad(
     // ---- single-pass bake -------------------------------------------------
     let (frag_dist, det_fmt) = fld.finish(inf.fld_mean, inf.fld_sd);
     writer.set_frag_length_dist(frag_dist.log_pmf());
+    if !is_paired {
+        writer.set_se_prior_explicit(inf.explicit_fld_args.mean || inf.explicit_fld_args.sd);
+    }
     let expected_format = match inf.lib_type.as_str() {
         "A" => None,
         s => LibraryFormat::parse(s).ok(),

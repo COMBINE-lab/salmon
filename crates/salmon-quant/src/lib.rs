@@ -798,6 +798,9 @@ pub fn map_to_rad(opts: &MapOptions, inf: &InferenceOptions, rad_path: &Path) ->
         // The FLD is the order-independent `DiscreteFld`-built one (paired) or
         // the prior (single-end).
         rw.set_frag_length_dist(fld.log_pmf());
+        if !opts.is_paired() {
+            rw.set_se_prior_explicit(inf.explicit_fld_args.mean || inf.explicit_fld_args.sd);
+        }
         // The rough seed EM's abundances seed the requant's bias model.
         if want_rough_abund {
             rw.set_initial_abundances(&counts);

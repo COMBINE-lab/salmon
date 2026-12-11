@@ -182,6 +182,9 @@ pub const BAKED_FLAGS_TAG: &str = "baked_flags";
 /// `[0, fld_len)`, baked at write time so a reader can quantify in a single pass
 /// with exact FLD parity instead of deriving it.
 pub const FRAG_LENGTH_DIST_TAG: &str = "frag_length_dist";
+/// Origin of a single-end baked prior: 0 = built-in, 1 = supplied mean or SD,
+/// other or absent = unknown.
+pub const SE_PRIOR_EXPLICIT_TAG: &str = "se_prior_explicit";
 /// File-tag name: initial per-reference abundance estimates (one `f64` each),
 /// baked when the write run quantified; a prior for future bias-aware requant.
 pub const INITIAL_ABUNDANCES_TAG: &str = "initial_abundances";

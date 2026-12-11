@@ -2102,7 +2102,19 @@ pub fn quantify_rad(
     // from the user, here or in the mapping run that baked it), widen it to an
     // SD of at least `SE_DEFAULT_PRIOR_MIN_CV` x mean: the default is a guess
     // about this library, and the bound is only as good as its lower tail.
-    let user_prior = opts.explicit_fld_args.mean || opts.explicit_fld_args.sd;
+    // For a baked single-end prior, use its producer's decision when known.
+    // Older files have no origin tag and retain the command-line fallback.
+    let baked_origin = if fld_source == FragLengthSource::RadBakedPrior {
+        match file_tag_map.get(salmon_rad::SE_PRIOR_EXPLICIT_TAG) {
+            Some(libradicl::rad_types::TagValue::U8(0)) => Some(false),
+            Some(libradicl::rad_types::TagValue::U8(1)) => Some(true),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let user_prior =
+        baked_origin.unwrap_or(opts.explicit_fld_args.mean || opts.explicit_fld_args.sd);
     let default_prior_only = matches!(
         fld_source,
         FragLengthSource::Prior | FragLengthSource::RadBakedPrior
@@ -2110,11 +2122,20 @@ pub fn quantify_rad(
     let se_cmf: Vec<f64> = if default_prior_only {
         let (mean, sd) = (fld.mean(), fld.sd());
         let wide_sd = sd.max(SE_DEFAULT_PRIOR_MIN_CV * mean);
+        let advice = if baked_origin.is_some() && matches!(run.input, RunInput::Rad { .. }) {
+            "pass --fldPolicy prior with --fldMean/--fldSD to replace the baked distribution"
+        } else {
+            "pass --fldMean/--fldSD to use a known distribution as given"
+        };
         tracing::info!(
-            "single-end fragment-length term: default prior widened to mean={mean:.1}, \
-             sd={wide_sd:.1} (pass --fldMean/--fldSD to use a known distribution as given)"
+            "single-end fragment-length term: default prior widened to mean={mean:.1}, sd={wide_sd:.1} ({advice})"
         );
-        let mut wide = FragmentLengthDistribution::new(1.0, opts.fld_max, mean, wide_sd, 4, 0.5, 1);
+        let max = if baked_origin.is_some() {
+            pmf.len() - 1
+        } else {
+            opts.fld_max
+        };
+        let mut wide = FragmentLengthDistribution::new(1.0, max, mean, wide_sd, 4, 0.5, 1);
         wide.cache();
         (0..pmf.len()).map(|l| wide.cmf(l)).collect()
     } else {
