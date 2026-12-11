@@ -1,6 +1,6 @@
 //! End-to-end output-contract checks for the deterministic flow (#1140):
 //! decoy exclusion survives the full index → RAD → requant round trip,
-//! phase 2 preserves phase 1's invocation record, and single-end provenance
+//! `cmd_info.json` records the reads invocation, and single-end provenance
 //! tells the truth about where the FLD came from.
 
 use std::path::{Path, PathBuf};
@@ -114,8 +114,8 @@ fn deterministic_flow_honors_the_output_contract_with_decoys() {
         "--deterministic and default runs must emit the same quant.sf row set"
     );
 
-    // Phase 2 keeps phase 1's invocation record: the index and the read files
-    // stay in cmd_info.json instead of being clobbered by a RAD-centric one.
+    // The invocation record is the reads run's: cmd_info.json names the index
+    // and the read files, not the intermediate RAD that was quantified.
     let cmd_info = std::fs::read_to_string(det.join("cmd_info.json")).unwrap();
     assert!(
         cmd_info.contains("\"index\"") && cmd_info.contains("r1.fq"),

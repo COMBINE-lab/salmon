@@ -33,13 +33,13 @@ use clap::{Args, Parser, Subcommand};
 // The global allocator (mimalloc by default). See the module for why the quant
 // hot path is sensitive to this and how the diagnostic features select it.
 mod global_alloc;
+mod rad_source;
 
-use salmon_align::{
-    project_genome_bam_to_rad, quantify_rad, BamInput, ExplicitFldArgs, FldPolicy,
-    GenomeProjectOptions, InferenceOptions, QuantRun, RunInput,
-};
+use salmon_align::{BamInput, ExplicitFldArgs, FldPolicy, GenomeProjectOptions, InferenceOptions};
 use salmon_index::{build as build_index, IndexBuildOptions};
-use salmon_quant::{map_to_rad, ChunkCodec, EmAccel, EmStop, MapOptions, ProgressCounters};
+use salmon_quant::{ChunkCodec, EmAccel, EmStop, MapOptions, ProgressCounters};
+
+use rad_source::{RadPlacement, RadSource};
 
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1472,465 +1472,6 @@ fn tailor_to_input(inf: &mut InferenceOptions, mode: InputMode) {
     }
 }
 
-/// Deterministic reads-mode quantification: map the FASTQ once to an
-/// intermediate RAD (baking a fixed, order-independent FLD and the resolved
-/// library format), then quantify from that RAD via [`quantify_rad`]. Because the
-/// FLD is fixed before equivalence-class assembly, the result is byte-identical
-/// across runs and thread counts. Re-reading the RAD is cheap, so this avoids a
-/// second *mapping* pass; the requant derives its own abundances from the RAD.
-/// Bias correction needs the reference sequence, but since we control both passes
-/// and phase 1 loads the index, we hand the index's sequences to phase 2 — so
-/// `--deterministic --seqBias/--gcBias/--posBias` needs no separate `-t`.
-/// Where a two-phase run's salmon-owned intermediate RAD lives: in
-/// `--radScratchDir` when given (created if needed; suffixed with the pid and the
-/// start time so concurrent runs sharing one scratch volume cannot collide — a pid
-/// alone repeats across containers and nodes), else under the output directory as
-/// before.
-fn intermediate_rad_path(
-    out_dir: &std::path::Path,
-    scratch_dir: Option<&std::path::Path>,
-    stem: &str,
-) -> Result<PathBuf> {
-    match scratch_dir {
-        Some(d) => {
-            std::fs::create_dir_all(d)
-                .with_context(|| format!("creating --radScratchDir {}", d.display()))?;
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |t| t.as_nanos());
-            Ok(d.join(format!("{stem}-{}-{nanos:x}.rad", std::process::id())))
-        }
-        None => Ok(out_dir.join(format!("{stem}.rad"))),
-    }
-}
-
-/// Best-effort removal of a salmon-owned intermediate RAD after a failed phase:
-/// the finalized file if it exists, and any `.partial-*` sibling a failed
-/// mapping pass left behind. The failure that fills a disk is precisely the one
-/// where the user needs the space back (#1140); an explicit `--writeRad` path
-/// is user-owned evidence and is never cleaned here.
-fn cleanup_intermediate_rad(path: &std::path::Path) {
-    let _ = std::fs::remove_file(path);
-    if let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
-        let prefix = format!("{name}.partial-");
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
-                if e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n.starts_with(&prefix))
-                {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
-    }
-}
-
-/// Total size of the given input files, for the intermediate-RAD space
-/// preflight; unreadable paths contribute 0 (the mapping pass will report them
-/// properly).
-fn total_file_bytes<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> u64 {
-    paths
-        .into_iter()
-        .filter_map(|p| std::fs::metadata(p).ok())
-        .map(|m| m.len())
-        .sum()
-}
-
-/// Warn up front when the volume that will hold the intermediate RAD has less
-/// free space than the total compressed input. The lz4 intermediate is
-/// typically of the same order as the compressed input (and grows with the
-/// multimapping rate, so no fixed per-fragment constant is safe — #1140); this
-/// is a warning rather than an error because the estimate is a proxy, and the
-/// RAD writer's periodic low-space check turns a genuinely filling disk into a
-/// prompt, actionable failure.
-fn preflight_rad_space(rad_path: &std::path::Path, input_bytes: u64) {
-    let dir = rad_path.parent().unwrap_or(std::path::Path::new("."));
-    if let Some(free) = salmon_core::free_disk_bytes(dir) {
-        if free < input_bytes {
-            let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
-            tracing::warn!(
-                "{} has {:.1} GiB free, less than the {:.1} GiB of input; the \
-                 deterministic intermediate RAD is typically of the same order as \
-                 the compressed input and may not fit. Consider --radScratchDir \
-                 <dir> (e.g. /dev/shm or node-local scratch) or --radCompress zstd.",
-                dir.display(),
-                gib(free),
-                gib(input_bytes)
-            );
-        }
-    }
-}
-
-/// Remove the previous run's abundance tables before this one starts. Results
-/// are written as the run goes, so one killed partway would otherwise leave them
-/// beside new metadata, where a later step reads the two as one result.
-fn remove_previous_quant_files(out_dir: &std::path::Path) -> Result<()> {
-    for name in ["quant.sf", "quant.genes.sf"] {
-        let path = out_dir.join(name);
-        match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("removing old {}", path.display()));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-// `--deterministic` (reads mode): a two-pass run. The first pass maps to a RAD
-// with order-independent models baked into the header; the second quantifies
-// from it. Splitting the run this way is what makes the result independent of
-// the thread count.
-fn run_deterministic(
-    map_opts: MapOptions,
-    inf: &InferenceOptions,
-    rad_out: Option<PathBuf>,
-    scratch_dir: Option<&std::path::Path>,
-    keep_rad: bool,
-    gene_map: Option<&GeneMapOpts>,
-    out_dir: &std::path::Path,
-    // The live mapping spinner, owned here so it can be stopped the moment
-    // phase 1 finishes (its counters do not advance during the requant).
-    spinner: Option<ProgressGuard>,
-) -> Result<()> {
-    // Wall-clock accounting spans both phases: phase 2 writes the run's
-    // `meta_info.json`, and its `total_time_seconds` must cover the whole
-    // run, not just the requant (#1140: a 10M-pair run otherwise reports
-    // ~0.4s against minutes of wall).
-    let run_start = std::time::Instant::now();
-    // Only seq/GC bias read the reference bases; positional bias needs just
-    // the transcript lengths, which the RAD header carries.
-    let needs_ref_seqs = inf.seq_bias || inf.gc_bias;
-    // An explicit `--writeRad PATH` is honoured (and kept — it was a requested
-    // output); otherwise a temp under the output directory, removed on success
-    // unless `--keepRad`.
-    let explicit = rad_out.is_some();
-    if explicit && scratch_dir.is_some() {
-        tracing::warn!("--radScratchDir is ignored when --writeRad names an explicit path");
-    }
-    // Scratch placement is for intermediates. Under `--skipQuant` there is no
-    // phase 2 and the RAD is the run's output, so it belongs in the output
-    // directory under its stable name rather than pid-suffixed on a scratch
-    // volume nothing was meant to be kept in. An explicit `--writeRad` still
-    // wins over both.
-    let deliverable = inf.skip_quant;
-    if deliverable && !explicit && scratch_dir.is_some() {
-        tracing::info!(
-            "--skipQuant makes the RAD this run's output, so it is written to the output \
-             directory rather than to --radScratchDir"
-        );
-    }
-    let rad_path = match rad_out {
-        Some(p) => p,
-        None => intermediate_rad_path(
-            out_dir,
-            if deliverable { None } else { scratch_dir },
-            "intermediate_mappings",
-        )?,
-    };
-    // The RAD writer opens its file before the mapping pass, so the output
-    // directory (where the default intermediate lives) must exist first.
-    std::fs::create_dir_all(out_dir)
-        .with_context(|| format!("creating output directory {}", out_dir.display()))?;
-    preflight_rad_space(
-        &rad_path,
-        total_file_bytes(
-            map_opts
-                .mates1
-                .iter()
-                .chain(map_opts.mates2.iter())
-                .chain(map_opts.unmated.iter()),
-        ),
-    );
-
-    // Phase 1 — map once, write the RAD (bakes the deterministic FLD + resolved
-    // library format); quantification happens in phase 2. With `--skipQuant`
-    // there is no phase 2, and the RAD is the deliverable rather than an
-    // intermediate. Alignment mode already worked this way.
-    let stop_after_mapping = inf.skip_quant;
-    remove_previous_quant_files(out_dir)?;
-    // The mapping pass returns its counters and writes no metadata: a run
-    // that goes on to quantify reports everything once, at the end. Only when
-    // mapping is the whole run is this pass's own account the run's output.
-    let mapped = map_to_rad(&map_opts, inf, &rad_path).and_then(|res| {
-        if stop_after_mapping {
-            tracing::info!("writing results to {}", out_dir.display());
-            salmon_quant::write_mapping_outputs(&map_opts, inf, &res)?;
-        }
-        Ok(res)
-    });
-    let map_res = match mapped {
-        Ok(r) => r,
-        Err(e) => {
-            if !explicit {
-                cleanup_intermediate_rad(&rad_path);
-            }
-            return Err(e).context("deterministic mapping pass failed");
-        }
-    };
-    drop(spinner); // stop + clear the mapping spinner before phase-2 logging
-    let pct = if map_res.num_processed > 0 {
-        100.0 * map_res.num_mapped as f64 / map_res.num_processed as f64
-    } else {
-        0.0
-    };
-    tracing::info!(
-        "deterministic: mapped {} / {} fragments ({:.2}%); quantifying from intermediate RAD",
-        map_res.num_mapped,
-        map_res.num_processed,
-        pct
-    );
-
-    if stop_after_mapping {
-        // The classes are built by phase 2, which is exactly the pass
-        // `--skipQuant` asks not to run, so there is nothing to dump. Saying so
-        // beats writing no file and no explanation: the removed one-pass path's
-        // `--skipQuant --dumpEq` did produce a dump, so the difference would
-        // otherwise look like the flag being dropped.
-        if inf.dump_eq || inf.dump_eq_weights {
-            tracing::warn!(
-                "--dumpEq/--dumpEqWeights has nothing to write under --skipQuant --deterministic: \
-                 equivalence classes are built by the quantification pass, which --skipQuant \
-                 skips. Quantify the RAD that was kept with `--rad {} --dumpEq` to produce them.",
-                rad_path.display()
-            );
-        }
-        // Same notice as the other drivers give, so -g is not dropped silently (#1314).
-        if gene_map.is_some() {
-            tracing::info!(
-                "--skipQuant: gene-level aggregation (-g) skipped — no abundances were estimated"
-            );
-        }
-        tracing::info!(
-            "--skipQuant: mapping only; the RAD at {} is the output",
-            rad_path.display()
-        );
-        return Ok(());
-    }
-
-    // Phase 2 — deterministic quant from the RAD (fixed baked FLD + library
-    // format ⇒ order-independent eq-classes + EM). Mirrors the `--rad` knob wiring.
-    // Seq/GC bias need the reference sequence, and in reads mode it always comes
-    // from the index (which carries the sequences by construction — we just
-    // mapped against it); `-t` is warned-and-ignored at dispatch. A previous
-    // comment here claimed `-t` was "honoured as a fallback", but the fallback
-    // was unreachable: with bias on this load always wins, with bias off the
-    // sequences are never read (#1140).
-    // `RunInput::Reads` carries the true invocation record and names the read
-    // files, so the metadata describes the run the user made rather than the
-    // requant's RAD-centric view of it (#1140).
-    let mut run = QuantRun::new(
-        RunInput::Reads(map_opts.invocation()),
-        out_dir.to_path_buf(),
-    );
-    if needs_ref_seqs {
-        run.ref_seqs = Some(
-            salmon_index::load_ref_seqs(&map_opts.index_dir)
-                .context("loading reference sequences from the index for deterministic bias")?,
-        );
-    }
-    run.prior_seconds = run_start.elapsed().as_secs_f64();
-    run.external_start_time = Some(map_res.start_time.clone());
-    let res = match quantify_rad(inf, &run, &rad_path) {
-        Ok(r) => r,
-        Err(e) => {
-            if !explicit && !keep_rad {
-                cleanup_intermediate_rad(&rad_path);
-            }
-            return Err(e).context("deterministic requant pass failed");
-        }
-    };
-    let pct2 = if res.num_processed > 0 {
-        100.0 * res.num_mapped as f64 / res.num_processed as f64
-    } else {
-        0.0
-    };
-    tracing::info!(
-        "{} fragments from intermediate RAD, {} quantified ({:.2}%); {} equivalence classes",
-        res.num_processed,
-        res.num_mapped,
-        pct2,
-        res.num_eq_classes
-    );
-    // No `--skipQuant` guard here, deliberately: this driver returns early for
-    // that case (see `stop_after_mapping` above), so reaching this point means
-    // phase 2 ran and produced real abundances.
-    if let Some(gm) = gene_map {
-        write_gene_level(
-            out_dir,
-            gm,
-            &res.quant_rows(),
-            &res.names,
-            &res.lengths,
-            &res.eff_lengths,
-            &res.tpm,
-            &res.counts,
-        )?;
-    }
-    // Remove the intermediate unless kept (an explicit --writeRad path is always
-    // kept).
-    if explicit || keep_rad {
-        tracing::info!("kept intermediate RAD at {}", rad_path.display());
-    } else if let Err(e) = std::fs::remove_file(&rad_path) {
-        tracing::warn!(
-            "could not remove intermediate RAD {}: {e}",
-            rad_path.display()
-        );
-    }
-    Ok(())
-}
-
-/// Alignment-mode `--deterministic`: write the transcriptome BAM's placements to
-/// an intermediate salmon RAD (one pass — baking an order-independent FLD +
-/// library format, and rough abundances when bias is requested), then quantify
-/// from it via the same deterministic [`quantify_rad`] the reads path uses, so
-/// the result is byte-identical across thread counts. Score-based (carries the
-/// BAM `AS` tag) unless `--errorModel` trains the order-independent counting
-/// error model in a second pass over the BAM.
-// The same two-pass split for alignment input: BAM to RAD, then quantify.
-fn run_deterministic_align(
-    input: BamInput,
-    inf: &InferenceOptions,
-    out_dir: PathBuf,
-    rad_out: Option<PathBuf>,
-    scratch_dir: Option<&std::path::Path>,
-    keep_rad: bool,
-    gene_map: Option<&GeneMapOpts>,
-    codec: ChunkCodec,
-) -> Result<()> {
-    // Both phases count toward the reported run time (see run_deterministic).
-    let run_start = std::time::Instant::now();
-    let start_time = salmon_align::asctime_now();
-    // This driver converts the user's BAM into the intermediate RAD itself, so
-    // the fragment-length distribution really was derived from alignments —
-    // phase 2 must not report the internal handoff (`rad_baked`), which is the
-    // right answer only for a RAD the user supplied (#1140).
-    let mut run = QuantRun::new(
-        RunInput::Alignments {
-            alignments: input.bam.clone(),
-            targets: input.transcripts.clone(),
-        },
-        out_dir.clone(),
-    );
-    // An explicit `--writeRad PATH` is honoured and kept; otherwise a temp under
-    // the output dir, removed on success unless `--keepRad` (or `--skipQuant`,
-    // where the RAD is the deliverable).
-    let explicit = rad_out.is_some();
-    if explicit && scratch_dir.is_some() {
-        tracing::warn!("--radScratchDir is ignored when --writeRad names an explicit path");
-    }
-    // Same rule as the reads path: `--skipQuant` makes the RAD this run's
-    // output, and an output belongs in the output directory under a stable name
-    // rather than pid-suffixed on a scratch volume.
-    let deliverable = inf.skip_quant;
-    if deliverable && !explicit && scratch_dir.is_some() {
-        tracing::info!(
-            "--skipQuant makes the RAD this run's output, so it is written to the output \
-             directory rather than to --radScratchDir"
-        );
-    }
-    let rad_path = match rad_out {
-        Some(p) => p,
-        None => intermediate_rad_path(
-            &out_dir,
-            if deliverable { None } else { scratch_dir },
-            "intermediate_alignments",
-        )?,
-    };
-    std::fs::create_dir_all(&out_dir)
-        .with_context(|| format!("creating output directory {}", out_dir.display()))?;
-    preflight_rad_space(&rad_path, total_file_bytes(std::iter::once(&input.bam)));
-
-    // Phase 1 — one BAM pass: write placements + bake FLD / library format
-    // (+ rough abundances when bias is on) so phase 2 is a single baked pass.
-    remove_previous_quant_files(&out_dir)?;
-    let summary = match salmon_align::write_alignment_rad(&input, inf, &rad_path, codec) {
-        Ok(r) => r,
-        Err(e) => {
-            if !explicit {
-                cleanup_intermediate_rad(&rad_path);
-            }
-            return Err(e).context("deterministic alignment RAD-write pass failed");
-        }
-    };
-    let pct = if summary.num_processed > 0 {
-        100.0 * summary.num_mapped as f64 / summary.num_processed as f64
-    } else {
-        0.0
-    };
-    tracing::info!(
-        "deterministic: wrote {} / {} fragments ({:.2}%) to the intermediate RAD; quantifying",
-        summary.num_mapped,
-        summary.num_processed,
-        pct
-    );
-    // The unusable-`AS` verdict is born here in phase 1, but `meta_info.json`
-    // is written by phase 2 — hand it across so pipelines that only keep the
-    // output directory see it in `diagnostics`, not just the log (#1140).
-    if let Some(w) = &summary.score_tag_warning {
-        run.extra_diagnostics.push(salmon_core::Diagnostic::new(
-            "bam_score_tags_unusable",
-            "warning",
-            w.clone(),
-        ));
-    }
-
-    // Phase 2 — quantify from the fully-baked RAD (single pass, order-independent).
-    run.prior_seconds = run_start.elapsed().as_secs_f64();
-    run.external_start_time = Some(start_time);
-    let res = match quantify_rad(inf, &run, &rad_path) {
-        Ok(r) => r,
-        Err(e) => {
-            if !explicit && !keep_rad && !inf.skip_quant {
-                cleanup_intermediate_rad(&rad_path);
-            }
-            return Err(e).context("deterministic requant pass failed");
-        }
-    };
-    let pct2 = if res.num_processed > 0 {
-        100.0 * res.num_mapped as f64 / res.num_processed as f64
-    } else {
-        0.0
-    };
-    tracing::info!(
-        "{} fragments from intermediate RAD, {} quantified ({:.2}%); {} equivalence classes",
-        res.num_processed,
-        res.num_mapped,
-        pct2,
-        res.num_eq_classes
-    );
-    // `--skipQuant` estimates no abundances; aggregating the zero rows to
-    // gene level would announce success over an empty result (#1140 — the
-    // deterministic reads driver already skipped it, the others wrote
-    // zeros silently).
-    if inf.skip_quant && gene_map.is_some() {
-        tracing::info!(
-            "--skipQuant: gene-level aggregation (-g) skipped — no abundances were estimated"
-        );
-    } else if let Some(gm) = gene_map {
-        write_gene_level(
-            &out_dir,
-            gm,
-            &res.quant_rows(),
-            &res.names,
-            &res.lengths,
-            &res.eff_lengths,
-            &res.tpm,
-            &res.counts,
-        )?;
-    }
-    if explicit || keep_rad || inf.skip_quant {
-        tracing::info!("kept intermediate RAD at {}", rad_path.display());
-    } else if let Err(e) = std::fs::remove_file(&rad_path) {
-        tracing::warn!(
-            "could not remove intermediate RAD {}: {e}",
-            rad_path.display()
-        );
-    }
-    Ok(())
-}
-
 /// Resolve the RAD chunk-compression codec from the CLI flags.
 fn rad_codec_from_args(no_compress_rad: bool, rad_compress: &str) -> Result<ChunkCodec> {
     if no_compress_rad {
@@ -1944,141 +1485,6 @@ fn rad_codec_from_args(no_compress_rad: bool, rad_compress: &str) -> Result<Chun
     })
 }
 
-/// Genome-alignment mode (`-a <genome.bam> --annotation <gtf>`): project the
-/// spliced genome alignments into transcriptome coordinates with bramble, write
-/// a salmon RAD, then quantify from it with the deterministic `quantify_rad`.
-// `--annotation`: project a genome BAM into transcript coordinates, then
-// quantify the resulting RAD through the ordinary path.
-fn run_genome_project(
-    gp: GenomeProjectOptions,
-    inf: &InferenceOptions,
-    targets: Option<PathBuf>,
-    out_dir: PathBuf,
-    rad_out: Option<PathBuf>,
-    scratch_dir: Option<&std::path::Path>,
-    keep_rad: bool,
-    gene_map: Option<&GeneMapOpts>,
-) -> Result<()> {
-    // Both phases count toward the reported run time (see run_deterministic).
-    let run_start = std::time::Instant::now();
-    let start_time = salmon_align::asctime_now();
-    let explicit = rad_out.is_some();
-    if explicit && scratch_dir.is_some() {
-        tracing::warn!("--radScratchDir is ignored when --writeRad names an explicit path");
-    }
-    // Deliverable-vs-intermediate rule, same as the reads/alignment drivers
-    // (#1149/#1140): under `--skipQuant` the projected RAD is the run's only
-    // output, so it belongs in the output directory under its stable name —
-    // not pid-suffixed in scratch, where a "successful" run would leave the
-    // output directory empty.
-    let deliverable = inf.skip_quant;
-    if deliverable && scratch_dir.is_some() {
-        tracing::info!(
-            "--skipQuant makes the projected RAD this run's output, so it is written to \
-             the output directory rather than to --radScratchDir"
-        );
-    }
-    let rad_path = match rad_out {
-        Some(p) => p,
-        None => intermediate_rad_path(
-            &out_dir,
-            if deliverable { None } else { scratch_dir },
-            "genome_projected",
-        )?,
-    };
-    std::fs::create_dir_all(&out_dir)
-        .with_context(|| format!("creating output directory {}", out_dir.display()))?;
-    preflight_rad_space(&rad_path, total_file_bytes(std::iter::once(&gp.bam)));
-
-    // Phase 1 — project the genome BAM into a fully-baked transcriptome RAD.
-    remove_previous_quant_files(&out_dir)?;
-    let art = match project_genome_bam_to_rad(&gp, inf, &rad_path) {
-        Ok(r) => r,
-        Err(e) => {
-            if !explicit {
-                cleanup_intermediate_rad(&rad_path);
-            }
-            return Err(e).context("genome projection pass failed");
-        }
-    };
-    let pct = if art.num_processed > 0 {
-        100.0 * art.num_mapped as f64 / art.num_processed as f64
-    } else {
-        0.0
-    };
-    tracing::info!(
-        "projected {} / {} read groups ({:.2}%) onto {} annotated transcripts; quantifying",
-        art.num_mapped,
-        art.num_processed,
-        pct,
-        art.names.len()
-    );
-
-    // Phase 2 — quantify from the projected RAD (single baked pass). Hand the
-    // reconstructed transcript sequences to bias correction (no `-t` needed).
-    // Genome projection is alignment input too: the FLD is observed while
-    // projecting the genome BAM, not carried in from a user-supplied RAD, so
-    // `frag_length_source` must say `alignments` rather than `rad_baked`.
-    let mut run = QuantRun::new(
-        RunInput::Alignments {
-            alignments: gp.bam.clone(),
-            targets,
-        },
-        out_dir.clone(),
-    );
-    run.ref_seqs = art.ref_seqs;
-    run.prior_seconds = run_start.elapsed().as_secs_f64();
-    run.external_start_time = Some(start_time);
-    let res = match quantify_rad(inf, &run, &rad_path) {
-        Ok(r) => r,
-        Err(e) => {
-            // Under `--skipQuant` the RAD is the deliverable: keep it, as the
-            // success path below and the `-a` driver do.
-            if !explicit && !keep_rad && !deliverable {
-                cleanup_intermediate_rad(&rad_path);
-            }
-            return Err(e).context("genome-projected quantification failed");
-        }
-    };
-    tracing::info!(
-        "{} fragments from projected RAD, {} quantified; {} equivalence classes",
-        res.num_processed,
-        res.num_mapped,
-        res.num_eq_classes
-    );
-    // `--skipQuant` estimates no abundances; aggregating the zero rows to
-    // gene level would announce success over an empty result (#1140 — the
-    // deterministic reads driver already skipped it, the others wrote
-    // zeros silently).
-    if inf.skip_quant && gene_map.is_some() {
-        tracing::info!(
-            "--skipQuant: gene-level aggregation (-g) skipped — no abundances were estimated"
-        );
-    } else if let Some(gm) = gene_map {
-        write_gene_level(
-            &out_dir,
-            gm,
-            &res.quant_rows(),
-            &res.names,
-            &res.lengths,
-            &res.eff_lengths,
-            &res.tpm,
-            &res.counts,
-        )?;
-    }
-    if explicit || keep_rad || deliverable {
-        tracing::info!("kept projected RAD at {}", rad_path.display());
-    } else if let Err(e) = std::fs::remove_file(&rad_path) {
-        tracing::warn!("could not remove projected RAD {}: {e}", rad_path.display());
-    }
-    Ok(())
-}
-
-// `salmon quant`: the main entry point. Most of its length is deciding which of
-// the several input modes the flags describe (reads, BAM, genome BAM, RAD; plain
-// or deterministic), validating that the combination makes sense, and reporting
-// clearly when it does not — a wrong mode chosen silently would be far worse
-// than an error.
 /// Warn, by name, about flags the selected mode cannot act on.
 ///
 /// The rule this serves: a flag that does nothing must say so. Salmon already
@@ -2247,10 +1653,63 @@ fn reads_only_mapping_flags(args: &QuantArgs) -> Vec<(&'static str, bool)> {
     ]
 }
 
+// `salmon quant`: the main entry point. It decides which input mode the flags
+// describe (reads, transcriptome BAM, genome BAM, RAD), checks that the
+// combination makes sense, and reports clearly when it does not — a wrong mode
+// chosen silently would be far worse than an error. The run itself is the same
+// for every mode: `rad_source::run`.
 fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     if args.ont {
         long_read_redirect();
     }
+    check_quant_args(&args)?;
+    let nthreads = init_thread_pool(args.threads)?;
+    let gene_map = load_gene_map(args.gene_map.clone(), args.ignore_tx_version)?;
+    check_removed_online_flags(&args)?;
+
+    // Every inference flag is forwarded here, once, for whichever input mode
+    // the flags select.
+    let mut inf = inference_options(&args);
+    if inf.em.use_vbem && args.em_accel == EmAccelArg::Daarem {
+        anyhow::bail!(
+            "--emAccel daarem requires plain EM (--useEM or --meta); with VBEM, the \
+             default optimizer, use --emAccel none or squarem"
+        );
+    }
+    if args.meta {
+        tracing::info!(
+            "--meta: metagenomic preset (plain EM, uniform init, {} range-factorization bins{})",
+            inf.range_factorization_bins,
+            if args.range_factorization_bins.is_some() {
+                " as given"
+            } else {
+                ""
+            }
+        );
+    }
+
+    // Where the fragments come from. Each branch reports, by name, the flags
+    // its mode cannot act on.
+    let (mode, source) = if args.alignments.is_some() {
+        (InputMode::Alignments, alignment_source(&args)?)
+    } else if args.rad.is_some() {
+        (InputMode::Rad, supplied_rad_source(&args))
+    } else {
+        (InputMode::Reads, reads_source(&args, nthreads, quiet)?)
+    };
+    tailor_to_input(&mut inf, mode);
+    let placement = RadPlacement {
+        write_rad: args.write_rad.clone(), // honour an explicit --writeRad path
+        scratch_dir: args.rad_scratch_dir.clone(),
+        keep_rad: args.keep_rad,
+    };
+    rad_source::run(source, &inf, &args.output, &placement, gene_map.as_ref())
+}
+
+/// Reject the flag combinations that are wrong whatever the input mode, and
+/// say which accepted-for-compatibility flags do nothing. Runs before any
+/// work, so every mode reports the same problem the same way.
+fn check_quant_args(args: &QuantArgs) -> Result<()> {
     // Validate `-l` here, before any mode dispatch, so every path rejects a
     // bad library type identically. Reads mode parsed it with `?` deep inside
     // `quantify`, while every alignment/RAD call site discarded the error with
@@ -2369,15 +1828,19 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
             asked.join(" / ")
         );
     }
+    Ok(())
+}
 
-    // Bound the global rayon pool (used by the EM and bias passes) to the
-    // requested thread count; otherwise it spans every core regardless of -p.
-    let nthreads = if args.threads == 0 {
+/// Bound the global rayon pool (used by the EM and bias passes) to the
+/// requested thread count, and return that count; otherwise the pool spans
+/// every core regardless of `-p`. `0` asks for every core.
+fn init_thread_pool(threads: usize) -> Result<usize> {
+    let nthreads = if threads == 0 {
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
     } else {
-        args.threads
+        threads
     };
     // Clamp to what the machine can actually give. An unsatisfiable `-p` is an
     // ordinary user error — an unset `$SLURM_CPUS_PER_TASK`, a typo'd digit —
@@ -2406,9 +1869,13 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     {
         anyhow::bail!("could not create a thread pool of {nthreads} thread(s): {e}");
     }
-    let out_dir = args.output.clone();
-    let gene_map = load_gene_map(args.gene_map.clone(), args.ignore_tx_version)?;
+    Ok(nthreads)
+}
 
+/// `--online` and its knobs name the one-pass inference path, removed in
+/// 2.12.0: refuse the path, and say that its knobs and `--deterministic` no
+/// longer do anything.
+fn check_removed_online_flags(args: &QuantArgs) -> Result<()> {
     // The one-pass online path was removed in 2.12.0 (deprecated since 2.6.0).
     // Refuse it rather than run a different algorithm than the one requested,
     // and name what replaces each thing it did.
@@ -2454,243 +1921,145 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
             );
         }
     }
-    // Every inference flag is forwarded here, once, for whichever input mode
-    // the rest of this function selects.
-    let mut inf = inference_options(&args);
-    if inf.em.use_vbem && args.em_accel == EmAccelArg::Daarem {
-        anyhow::bail!(
-            "--emAccel daarem requires plain EM (--useEM or --meta); with VBEM, the \
-             default optimizer, use --emAccel none or squarem"
-        );
-    }
-    if args.meta {
-        tracing::info!(
-            "--meta: metagenomic preset (plain EM, uniform init, {} range-factorization bins{})",
-            inf.range_factorization_bins,
-            if args.range_factorization_bins.is_some() {
-                " as given"
-            } else {
-                ""
-            }
-        );
-    }
-    // Alignment-based mode: quantify directly from a BAM.
-    // Snapshot before the mode branches move fields out of `args`; both `-a`
-    // and `--rad` report the same set.
-    let reads_only_flags = reads_only_mapping_flags(&args);
-    if let Some(bam) = args.alignments {
-        warn_inert_in_mode(
-            "alignment mode (-a)",
-            Some(("configures", "configure")),
-            "salmon's read mapper, and these alignments were produced by another aligner",
-            &reads_only_flags,
-        );
-        if args.index.is_some() {
-            // Accepted-but-inert flags must say so (#1140): the BAM is
-            // quantified as given; no index is consulted in this mode.
-            tracing::warn!(
-                "-i/--index is ignored in alignment mode (-a): the input alignments are \
-                 quantified directly and the index is never consulted"
-            );
-        }
-        if args.write_unmapped_names {
-            // Only the reads-mode mapper tracks per-read mapping failures; an
-            // alignment/RAD input carries only the records that aligned.
-            tracing::warn!(
-                "--writeUnmappedNames is ignored in alignment mode (-a): unmapped-read \
-                 tracking exists only in reads mode"
-            );
-        }
-        warn_unsupported_mapping_output(
-            &args.write_mappings,
-            &args.write_bam,
-            "alignment mode (-a)",
-            "the input alignments already are the per-mapping records",
-        );
-        warn_unsupported_fld_policy(args.fld_policy, "alignment mode (-a)");
-        tailor_to_input(&mut inf, InputMode::Alignments);
-        let mut input = BamInput::new(bam);
-        input.transcripts = args.targets;
-        input.no_error_model = args.no_error_model;
-        input.deterministic_error_model = args.error_model;
-        input.num_error_bins = args.num_error_bins.unwrap_or(4);
+    Ok(())
+}
 
-        // Genome-alignment mode: `-a <genome.bam> --annotation <gtf>` projects the
-        // spliced genome alignments into transcriptome coordinates (bramble) and
-        // quantifies the projection. Inherently RAD-based / deterministic.
-        if let Some(annotation) = args.annotation.clone() {
-            // Genome projection is inherently deterministic (RAD-based) and has no
-            // error model (bramble exposes no projected CIGAR), so flags that only
-            // matter for transcriptomic alignment are accepted but no-ops here.
-            if args.error_model {
-                tracing::warn!(
-                    "--errorModel has no effect in genome-projection mode (--annotation): \
-                     projection scores by bramble similarity, not an alignment error model"
-                );
-            }
-            let codec = rad_codec_from_args(
-                args.no_compress_rad,
-                args.rad_compress.as_deref().unwrap_or("lz4"),
-            )?;
-            let gp = GenomeProjectOptions {
-                bam: input.bam,
+/// Alignment input (`-a`): a transcriptome BAM, written out to a RAD as it
+/// is, or — with `--annotation` — a genome BAM whose spliced alignments are
+/// projected into transcript coordinates (bramble). Either way the RAD bakes
+/// an order-independent FLD and library format, so the result is
+/// byte-identical across thread counts. A transcriptome BAM is scored by its
+/// `AS` tag unless `--errorModel` opts into the order-independent error model.
+fn alignment_source(args: &QuantArgs) -> Result<RadSource> {
+    let bam = args.alignments.clone().expect("alignment mode has -a");
+    warn_inert_in_mode(
+        "alignment mode (-a)",
+        Some(("configures", "configure")),
+        "salmon's read mapper, and these alignments were produced by another aligner",
+        &reads_only_mapping_flags(args),
+    );
+    if args.index.is_some() {
+        // Accepted-but-inert flags must say so (#1140): the BAM is
+        // quantified as given; no index is consulted in this mode.
+        tracing::warn!(
+            "-i/--index is ignored in alignment mode (-a): the input alignments are \
+             quantified directly and the index is never consulted"
+        );
+    }
+    if args.write_unmapped_names {
+        // Only the reads-mode mapper tracks per-read mapping failures; an
+        // alignment/RAD input carries only the records that aligned.
+        tracing::warn!(
+            "--writeUnmappedNames is ignored in alignment mode (-a): unmapped-read \
+             tracking exists only in reads mode"
+        );
+    }
+    warn_unsupported_mapping_output(
+        &args.write_mappings,
+        &args.write_bam,
+        "alignment mode (-a)",
+        "the input alignments already are the per-mapping records",
+    );
+    warn_unsupported_fld_policy(args.fld_policy, "alignment mode (-a)");
+    let codec = rad_codec_from_args(
+        args.no_compress_rad,
+        args.rad_compress.as_deref().unwrap_or("lz4"),
+    )?;
+    if let Some(annotation) = args.annotation.clone() {
+        // Genome projection has no error model (bramble exposes no projected
+        // CIGAR), so flags that only matter for transcriptomic alignment are
+        // accepted but no-ops here.
+        if args.error_model {
+            tracing::warn!(
+                "--errorModel has no effect in genome-projection mode (--annotation): \
+                 projection scores by bramble similarity, not an alignment error model"
+            );
+        }
+        return Ok(RadSource::GenomeBam {
+            project: GenomeProjectOptions {
+                bam,
                 annotation,
                 genome_fasta: args.genome.clone(),
                 junc_miss_discount: args.junc_miss_discount,
                 rad_codec: codec,
-            };
-            return run_genome_project(
-                gp,
-                &inf,
-                input.transcripts,
-                args.output,
-                args.write_rad.clone(),
-                args.rad_scratch_dir.as_deref(),
-                args.keep_rad,
-                gene_map.as_ref(),
-            );
-        }
-
-        // Deterministic alignment quant: write the BAM's placements to an
-        // intermediate RAD (baking the FLD/library-format + rough abundances)
-        // and requantify from it, for results byte-identical across thread
-        // counts. Score-based (`AS`); `--errorModel` opts into the
-        // order-independent error model.
-        let codec = rad_codec_from_args(
-            args.no_compress_rad,
-            args.rad_compress.as_deref().unwrap_or("lz4"),
-        )?;
-        return run_deterministic_align(
-            input,
-            &inf,
-            args.output,
-            args.write_rad.clone(),
-            args.rad_scratch_dir.as_deref(),
-            args.keep_rad,
-            gene_map.as_ref(),
-            codec,
-        );
-    }
-
-    // RAD-input mode: quantify directly from a RAD file of mappings, in parallel.
-    if let Some(rad_path) = args.rad {
-        warn_inert_in_mode(
-            "RAD-input mode (--rad)",
-            Some(("configures", "configure")),
-            "salmon's read mapper, and a RAD already holds the mappings",
-            &reads_only_flags,
-        );
-        if args.index.is_some() {
-            // Accepted-but-inert flags must say so (#1140), same as `-a` above.
-            tracing::warn!(
-                "-i/--index is ignored in RAD-input mode (--rad): the RAD's own reference \
-                 table is used and the index is never consulted"
-            );
-        }
-        if args.write_unmapped_names {
-            tracing::warn!(
-                "--writeUnmappedNames is ignored in RAD-input mode (--rad): a RAD carries \
-                 only the fragments that mapped, and no read names"
-            );
-        }
-        // The alignment error model scores CIGARs and base qualities, which a RAD
-        // does not keep.
-        warn_inert_in_mode(
-            "RAD-input mode (--rad)",
-            Some(("configures", "configure")),
-            "the alignment error model, and a RAD holds no CIGARs or qualities",
-            &[
-                ("--errorModel", args.error_model),
-                ("--noErrorModel", args.no_error_model),
-                ("--numErrorBins", args.num_error_bins.is_some()),
-            ],
-        );
-        // The input *is* the RAD; the flags that would place or shape a new
-        // one have nothing to act on (#1140).
-        warn_inert_in_mode(
-            "RAD-input mode (--rad)",
-            Some(("shapes", "shape")),
-            "an intermediate RAD, and the --rad file is the input",
-            &[
-                ("--writeRad", args.write_rad.is_some()),
-                ("--keepRad", args.keep_rad),
-                ("--radScratchDir", args.rad_scratch_dir.is_some()),
-                ("--radCompress", args.rad_compress.is_some()),
-                ("--noCompressRad", args.no_compress_rad),
-            ],
-        );
-        warn_unsupported_mapping_output(
-            &args.write_mappings,
-            &args.write_bam,
-            "RAD-input mode (--rad)",
-            "a RAD carries no read names or sequences, so SAM/BAM records cannot be reconstructed",
-        );
-        // Fail on an unwritable output directory *before* reading the RAD and
-        // running the EM, as the reads, alignment and genome-projection drivers
-        // already do. Without this the run did the whole job and then discarded
-        // it: on the 26M-fragment benchmark the failure arrived at 12.74 s
-        // against a 12.81 s successful run, i.e. after the entire inference,
-        // and the message named no path (#1162).
-        //
-        // `aux_info` rather than the output directory alone, because that is the
-        // one the write actually failed on. Creating only the parent would still
-        // succeed for an existing-but-read-only `-o`, which is the more likely
-        // way to hit this than a missing parent.
-        let aux_dir = args.output.join("aux_info");
-        std::fs::create_dir_all(&aux_dir).with_context(|| {
-            format!(
-                "creating output directory {} (needed before quantification; \
-                 check that it is writable)",
-                args.output.display()
-            )
-        })?;
-        // Bias correction from RAD: seq/GC use the reference at each fragment's
-        // recorded position (the transcriptome `-t`), positional uses only the RAD.
-        tailor_to_input(&mut inf, InputMode::Rad);
-        let run = QuantRun::new(
-            RunInput::Rad {
-                rad: rad_path.clone(),
-                targets: args.targets,
             },
-            args.output,
-        );
-        remove_previous_quant_files(&run.output_dir)?;
-        let res = quantify_rad(&inf, &run, &rad_path).context("RAD-input quantification failed")?;
-        let pct = if res.num_processed > 0 {
-            100.0 * res.num_mapped as f64 / res.num_processed as f64
-        } else {
-            0.0
-        };
-        tracing::info!(
-            "{} fragments from RAD, {} quantified ({:.2}%); {} equivalence classes",
-            res.num_processed,
-            res.num_mapped,
-            pct,
-            res.num_eq_classes
-        );
-        // `--skipQuant` estimates no abundances; aggregating the zero rows to
-        // gene level would announce success over an empty result (#1140 — the
-        // deterministic reads driver already skipped it, the others wrote
-        // zeros silently).
-        if args.skip_quant && gene_map.is_some() {
-            tracing::info!(
-                "--skipQuant: gene-level aggregation (-g) skipped — no abundances were estimated"
-            );
-        } else if let Some(gm) = &gene_map {
-            write_gene_level(
-                &out_dir,
-                gm,
-                &res.quant_rows(),
-                &res.names,
-                &res.lengths,
-                &res.eff_lengths,
-                &res.tpm,
-                &res.counts,
-            )?;
-        }
-        return Ok(());
+            targets: args.targets.clone(),
+        });
     }
+    let mut input = BamInput::new(bam);
+    input.transcripts = args.targets.clone();
+    input.no_error_model = args.no_error_model;
+    input.deterministic_error_model = args.error_model;
+    input.num_error_bins = args.num_error_bins.unwrap_or(4);
+    Ok(RadSource::TranscriptomeBam { input, codec })
+}
 
+/// RAD input (`--rad`): quantify directly from a RAD file of mappings. Bias
+/// correction from a RAD uses the reference at each fragment's recorded
+/// position for seq/GC (the transcriptome `-t`); positional bias uses only
+/// the RAD.
+fn supplied_rad_source(args: &QuantArgs) -> RadSource {
+    warn_inert_in_mode(
+        "RAD-input mode (--rad)",
+        Some(("configures", "configure")),
+        "salmon's read mapper, and a RAD already holds the mappings",
+        &reads_only_mapping_flags(args),
+    );
+    if args.index.is_some() {
+        // Accepted-but-inert flags must say so (#1140), same as `-a` above.
+        tracing::warn!(
+            "-i/--index is ignored in RAD-input mode (--rad): the RAD's own reference \
+             table is used and the index is never consulted"
+        );
+    }
+    if args.write_unmapped_names {
+        tracing::warn!(
+            "--writeUnmappedNames is ignored in RAD-input mode (--rad): a RAD carries \
+             only the fragments that mapped, and no read names"
+        );
+    }
+    // The alignment error model scores CIGARs and base qualities, which a RAD
+    // does not keep.
+    warn_inert_in_mode(
+        "RAD-input mode (--rad)",
+        Some(("configures", "configure")),
+        "the alignment error model, and a RAD holds no CIGARs or qualities",
+        &[
+            ("--errorModel", args.error_model),
+            ("--noErrorModel", args.no_error_model),
+            ("--numErrorBins", args.num_error_bins.is_some()),
+        ],
+    );
+    // The input *is* the RAD; the flags that would place or shape a new
+    // one have nothing to act on (#1140).
+    warn_inert_in_mode(
+        "RAD-input mode (--rad)",
+        Some(("shapes", "shape")),
+        "an intermediate RAD, and the --rad file is the input",
+        &[
+            ("--writeRad", args.write_rad.is_some()),
+            ("--keepRad", args.keep_rad),
+            ("--radScratchDir", args.rad_scratch_dir.is_some()),
+            ("--radCompress", args.rad_compress.is_some()),
+            ("--noCompressRad", args.no_compress_rad),
+        ],
+    );
+    warn_unsupported_mapping_output(
+        &args.write_mappings,
+        &args.write_bam,
+        "RAD-input mode (--rad)",
+        "a RAD carries no read names or sequences, so SAM/BAM records cannot be reconstructed",
+    );
+    RadSource::ExistingRad {
+        rad: args.rad.clone().expect("RAD-input mode has --rad"),
+        targets: args.targets.clone(),
+    }
+}
+
+/// Reads input (`-1/-2`, `-r`): salmon maps the reads itself, by selective
+/// alignment or (`--sketch`) pseudoalignment, writing the placements to an
+/// intermediate RAD.
+fn reads_source(args: &QuantArgs, nthreads: usize, quiet: bool) -> Result<RadSource> {
     // Reads (selective-alignment / pseudoalignment) mode.
     // `-2` alone is reads input with a missing half, not "no reads": the generic
     // message below sent users hunting for an input they had already typed. The
@@ -2705,6 +2074,45 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
         !args.mates1.is_empty() || !args.unmated.is_empty(),
         "no reads provided: pass -1/-2 (paired), -r (single-end), -a (BAM), or --rad (RAD)"
     );
+    warn_inert_in_reads_mode(args);
+    anyhow::ensure!(
+        args.mates1.len() == args.mates2.len(),
+        "the number of -1 and -2 files must match"
+    );
+    let index = args
+        .index
+        .clone()
+        .context("reads mode requires -i/--index")?;
+    if args.targets.is_some() {
+        // Accepted-but-inert flags must say so (#1140). Both reads paths ignore
+        // `-t`: bias correction loads the reference sequences from the index
+        // (which carries them by construction), and the alignment error model
+        // it enables belongs to alignment input (`-a`).
+        tracing::warn!(
+            "-t/--targets is ignored in reads mode: bias correction uses the index's own \
+             reference sequences, and the alignment error model applies only to -a input"
+        );
+    }
+    let mut map = map_options(args, index, nthreads)?;
+    warn_unsupported_fld_policy(args.fld_policy, "reads mode");
+
+    // The mapping spinner: handed to the driver so it stops when mapping
+    // does, rather than spinning frozen through quantification.
+    let progress = Arc::new(ProgressCounters::default());
+    let spinner = if !quiet && !args.no_progress && std::io::stderr().is_terminal() {
+        map.progress = Some(progress.clone());
+        Some(ProgressGuard::start(progress))
+    } else {
+        None
+    };
+    Ok(RadSource::Reads {
+        map: Box::new(map),
+        spinner,
+    })
+}
+
+/// Name the flags reads mode cannot act on, each group with its reason.
+fn warn_inert_in_reads_mode(args: &QuantArgs) {
     // Alignment-input knobs have nothing to act on when salmon does its own
     // mapping. Their help text says "alignment mode", but saying it only in the
     // help means a user who passes one here learns nothing.
@@ -2801,27 +2209,16 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
             ],
         );
     }
-    anyhow::ensure!(
-        args.mates1.len() == args.mates2.len(),
-        "the number of -1 and -2 files must match"
-    );
-    let index = args.index.context("reads mode requires -i/--index")?;
-    if args.targets.is_some() {
-        // Accepted-but-inert flags must say so (#1140). Both reads paths ignore
-        // `-t`: bias correction loads the reference sequences from the index
-        // (which carries them by construction), and the alignment error model
-        // it enables belongs to alignment input (`-a`).
-        tracing::warn!(
-            "-t/--targets is ignored in reads mode: bias correction uses the index's own \
-             reference sequences, and the alignment error model applies only to -a input"
-        );
-    }
+}
 
-    tailor_to_input(&mut inf, InputMode::Reads);
-    let mut opts = MapOptions::new(index, args.output);
-    opts.mates1 = args.mates1;
-    opts.mates2 = args.mates2;
-    opts.unmated = args.unmated;
+/// The mapping pass's options, from the command line: the read files and
+/// index, the mapper's configuration, and the mapping outputs. (Inference
+/// flags are not here; see [`inference_options`].)
+fn map_options(args: &QuantArgs, index: PathBuf, nthreads: usize) -> Result<MapOptions> {
+    let mut opts = MapOptions::new(index, args.output.clone());
+    opts.mates1 = args.mates1.clone();
+    opts.mates2 = args.mates2.clone();
+    opts.unmated = args.unmated.clone();
     // 0 means "all cores" further down, so it stays 0; anything else takes the cap.
     opts.num_threads = if args.threads == 0 { 0 } else { nthreads };
     opts.decoder = piscem_rs::io::calibrate::DecoderPreference::parse(
@@ -2837,8 +2234,8 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     opts.sketch = args.sketch;
     opts.sketch_strict_orphan = args.sketch_strict_orphans;
     opts.write_unmapped_names = args.write_unmapped_names;
-    opts.write_mappings = args.write_mappings;
-    opts.write_bam = args.write_bam;
+    opts.write_mappings = args.write_mappings.clone();
+    opts.write_bam = args.write_bam.clone();
     opts.bam_compress_threads = args.bam_compress_threads;
     // RAD chunk compression; --noCompressRad overrides --radCompress.
     opts.rad_codec = rad_codec_from_args(
@@ -2880,7 +2277,16 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     opts.map_config.align.mismatch_pen = args.mp.unwrap_or(4).unsigned_abs() as i8;
     opts.map_config.align.gap_open_pen = args.go.unwrap_or(6) as i8;
     opts.map_config.align.gap_extend_pen = args.ge.unwrap_or(2) as i8;
+    warn_inert_under_sketch(args);
+    // chaining consensus + repetitive-hit guard
+    opts.map_config.collect.consensus_fraction = 1.0 - args.consensus_slack.unwrap_or(0.35);
+    opts.map_config.collect.max_hit_occ = args.max_occs_per_hit.unwrap_or(1000);
+    opts.max_read_occ = args.max_read_occ.unwrap_or(250);
+    Ok(opts)
+}
 
+/// Name the mapper flags that the selected mapping algorithm ignores.
+fn warn_inert_under_sketch(args: &QuantArgs) {
     // The sketch (pseudoalignment) path computes no alignment scores, uses its
     // own hardcoded seeding, and governs orphans solely through
     // `--sketchStrictOrphans` — so every selective-alignment knob below is
@@ -2956,34 +2362,6 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
             tracing::warn!("{msg}");
         }
     }
-    // chaining consensus + repetitive-hit guard
-    opts.map_config.collect.consensus_fraction = 1.0 - args.consensus_slack.unwrap_or(0.35);
-    opts.map_config.collect.max_hit_occ = args.max_occs_per_hit.unwrap_or(1000);
-    opts.max_read_occ = args.max_read_occ.unwrap_or(250);
-    warn_unsupported_fld_policy(args.fld_policy, "reads mode");
-
-    // Deterministic mode — map once to an intermediate RAD, then quantify from
-    // it with a fixed FLD (byte-identical output at any thread count, no second
-    // mapping pass).
-    // The phase-1 mapping spinner: handed into the driver so it stops when
-    // phase 1 does, rather than spinning frozen through phase 2.
-    let progress = Arc::new(ProgressCounters::default());
-    let spinner = if !quiet && !args.no_progress && std::io::stderr().is_terminal() {
-        opts.progress = Some(progress.clone());
-        Some(ProgressGuard::start(progress))
-    } else {
-        None
-    };
-    run_deterministic(
-        opts,
-        &inf,
-        args.write_rad, // honour an explicit --writeRad path
-        args.rad_scratch_dir.as_deref(),
-        args.keep_rad,
-        gene_map.as_ref(),
-        &out_dir,
-        spinner,
-    )
 }
 
 /// Shown when a legacy C++ invocation uses a removed/renamed option or
@@ -3864,57 +3242,5 @@ mod tests {
         assert!(opts.ignore_tx_version);
         assert_eq!(opts.map.get("T1").map(String::as_str), Some("G1"));
         assert_eq!(opts.map.get("T2").map(String::as_str), Some("G1"));
-    }
-
-    /// The salmon-owned intermediate goes to the scratch dir (pid-suffixed so
-    /// concurrent runs sharing one scratch volume cannot collide) when given,
-    /// else under the output directory with the historical fixed name.
-    #[test]
-    fn intermediate_rad_path_placement() {
-        let tmp = tempfile::tempdir().unwrap();
-        let out = tmp.path().join("out");
-        let scratch = tmp.path().join("scratch");
-
-        let p = intermediate_rad_path(&out, None, "intermediate_mappings").unwrap();
-        assert_eq!(p, out.join("intermediate_mappings.rad"));
-
-        let p = intermediate_rad_path(&out, Some(&scratch), "intermediate_mappings").unwrap();
-        assert!(scratch.is_dir(), "scratch dir must be created");
-        assert_eq!(p.parent().unwrap(), scratch);
-        let name = p.file_name().unwrap().to_str().unwrap();
-        assert!(
-            name.starts_with("intermediate_mappings-") && name.ends_with(".rad"),
-            "pid-suffixed name, got {name}"
-        );
-        // The pid alone repeats across containers and nodes; the start time
-        // after it keeps two such runs apart.
-        let pid = format!("intermediate_mappings-{}-", std::process::id());
-        assert!(
-            name.strip_prefix(&pid)
-                .and_then(|r| r.strip_suffix(".rad"))
-                .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_hexdigit())),
-            "pid and start time in the name, got {name}"
-        );
-    }
-
-    /// After a failed pass, cleanup removes the finalized intermediate and any
-    /// `.partial-*` sibling, and touches nothing else in the directory.
-    #[test]
-    fn cleanup_intermediate_rad_removes_file_and_partials() {
-        let tmp = tempfile::tempdir().unwrap();
-        let rad = tmp.path().join("intermediate_mappings.rad");
-        let partial = tmp.path().join("intermediate_mappings.rad.partial-12345");
-        let bystander = tmp.path().join("quant.sf");
-        std::fs::write(&rad, b"x").unwrap();
-        std::fs::write(&partial, b"x").unwrap();
-        std::fs::write(&bystander, b"x").unwrap();
-
-        cleanup_intermediate_rad(&rad);
-        assert!(!rad.exists());
-        assert!(!partial.exists());
-        assert!(bystander.exists());
-
-        // Idempotent on an already-clean directory.
-        cleanup_intermediate_rad(&rad);
     }
 }
