@@ -419,7 +419,8 @@ pub struct OutputSet<'a> {
 /// compact because these files are read by people as often as by tools.
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let json = serde_json::to_string_pretty(value)?;
-    std::fs::write(path, json).with_context(|| format!("writing {}", path.display()))?;
+    salmon_core::write_via_rename(path, |w| w.write_all(json.as_bytes()))
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
@@ -428,6 +429,9 @@ pub fn write_output_set(set: &OutputSet) -> Result<()> {
     let dir = set.dir;
     let rows = set.rows;
     std::fs::create_dir_all(dir.join("aux_info")).context("creating output dirs")?;
+
+    // Fail before publishing tables if the invocation cannot be recorded.
+    write_json(&dir.join("cmd_info.json"), set.cmd_info)?;
 
     // quant.sf (EffectiveLength + NumReads at --sigDigits decimals; TPM at 6).
     if let Some(q) = &set.quant {
@@ -466,8 +470,6 @@ pub fn write_output_set(set: &OutputSet) -> Result<()> {
     // lib_format_counts.json. The struct and its C++-matching field semantics
     // live in `salmon_core::LibFormatCountsFile`.
     write_json(&dir.join("lib_format_counts.json"), set.lib_format_counts)?;
-
-    write_json(&dir.join("aux_info").join("meta_info.json"), set.meta)?;
 
     // aux_info/bootstrap/{names.tsv.gz, bootstraps.gz}: posterior samples
     // (gzipped tab-separated names; gzipped raw little-endian f64, each
@@ -550,9 +552,8 @@ pub fn write_output_set(set: &OutputSet) -> Result<()> {
         w.flush()?;
     }
 
-    // cmd_info.json — the invocation record.
-    write_json(&dir.join("cmd_info.json"), set.cmd_info)?;
-    Ok(())
+    // Last within this writer. The CLI can still fail during gene aggregation.
+    write_json(&dir.join("aux_info").join("meta_info.json"), set.meta)
 }
 
 /// Guard the assumption that the references we omit from `quant.sf` hold no

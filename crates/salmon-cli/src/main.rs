@@ -2498,9 +2498,8 @@ fn main() -> Result<()> {
 /// merges its diagnostics into, and it is what the exit code should agree with.
 fn fail_on_error_diagnostics(out_dir: &std::path::Path) -> Result<()> {
     let path = out_dir.join("aux_info").join("meta_info.json");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Ok(());
-    };
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("reading run diagnostics from {}", path.display()))?;
     let meta: serde_json::Value =
         serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))?;
     let errors: Vec<&str> = meta["diagnostics"]

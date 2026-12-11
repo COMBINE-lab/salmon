@@ -1398,3 +1398,36 @@ fn a_table_collision_fails_before_either_table_is_removed() {
         check(&link);
     }
 }
+
+#[test]
+fn failed_supporting_outputs_do_not_publish_new_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = fixture(dir.path());
+    for (name, blocked) in [("cmd", "cmd_info.json"), ("boot", "aux_info/bootstrap")] {
+        let out = dir.path().join(name);
+        std::fs::create_dir_all(out.join("aux_info")).unwrap();
+        if name == "cmd" {
+            std::fs::create_dir(out.join(blocked)).unwrap();
+        } else {
+            std::fs::write(out.join(blocked), "occupied").unwrap();
+        }
+        let o = run(&[
+            os("quant"),
+            os("-i"),
+            fx.index.as_os_str(),
+            os("-l"),
+            os("U"),
+            os("-r"),
+            fx.se.as_os_str(),
+            os("-p"),
+            os("1"),
+            os("-o"),
+            out.as_os_str(),
+            os("--numBootstraps"),
+            os("2"),
+        ]);
+        assert!(!o.status.success());
+        assert!(!out.join("aux_info/meta_info.json").exists());
+        assert_eq!(out.join("quant.sf").is_file(), name == "boot");
+    }
+}
