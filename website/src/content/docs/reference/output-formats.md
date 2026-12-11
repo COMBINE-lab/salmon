@@ -125,6 +125,7 @@ aggregates (no per-fragment cost) and are emitted for every mode — reads,
 | `num_em_iterations` | int | EM/VBEM iterations actually run; when components stop separately (see `em_components`), the most any component ran |
 | `em_converged` | bool | whether the relative-difference criterion was met before the iteration cap — over all transcripts at once under the `global` stopping rule, by every connected component under `projected` |
 | `em_components` | object | how the optimizer's connected components ended (below); omitted with `--emAccel` |
+| `replicate_seed` | int | the `--seed` the bootstrap replicates or Gibbs samples were drawn with (0, the default, is salmon's fixed seed); omitted when no replicates were drawn |
 | `posterior_sampler` | object | the engine that drew the Gibbs samples, its settings and (for NUTS) diagnostics (below); omitted when no Gibbs samples were drawn |
 | `detected_library_type` | string \| null | library format observed by the auto-detector (reads / `--rad`); `null` if not observed (e.g. `-a` transcriptomic BAM) |
 | `seq_bias_context_length` | int | sequence-bias model context length, in nucleotides; omitted when `--seqBias` was not requested |
@@ -174,6 +175,8 @@ fishpond read.
 | `engine` | string | `gibbs` or `nuts` (`--posteriorSampler`) |
 | `num_samples` | int | samples drawn |
 | `thinning_factor` | int | Gibbs rounds or NUTS sweeps between recorded samples |
+| `chain_lengths` | int array | the samples of each chain, in the order they appear in `bootstraps.gz`. NUTS draws one chain. Gibbs draws 1, 2, 4 or 8 (from 50, 100 and 200 samples), each restarted from the point estimate, so mixing diagnostics must treat them as separate chains |
+| `prior_unit` | string | `transcript` or `nucleotide`: whether the base prior is per transcript or scaled by effective length (`--perNucleotidePrior`) |
 | `min_transcript_prior` | float | the smallest per-transcript prior the configuration gives (NUTS requires at least 0.5) |
 | `nuts` | object | NUTS only: what the sampler did over the recorded sweeps (below) |
 

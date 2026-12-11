@@ -692,7 +692,7 @@ fn exact_long_runs_each_kernel() {
 }
 
 #[test]
-fn checked_dispatch_rejects_unusable_classes_and_prior_overflow() {
+fn checked_dispatch_rejects_invalid_inputs_and_prior_overflow() {
     let _guard = lock();
     for sampler in [PosteriorSampler::Nuts, PosteriorSampler::Gibbs] {
         let opts = GibbsOptions::for_em(&EmOptions::default(), 2, 1)
@@ -711,11 +711,54 @@ fn checked_dispatch_rejects_unusable_classes_and_prior_overflow() {
             run(&p, &opts.clone().with_prior(Some(1e308))).unwrap_err(),
             "posterior prior too large for transcript 0: 1e308"
         );
-        p.weights.fill(0.0);
-        assert!(run(&p, &opts).unwrap_err().contains("class 0"));
         p.weights[0] = f64::NAN;
         assert!(run(&p, &opts).unwrap_err().contains("class 0"));
         p.starts[1] += 1;
         assert!(run(&p, &opts).is_err());
+    }
+}
+
+/// A class with fragments but no usable weight is left out of the samples, as
+/// the EM leaves it out of the point estimate: both engines draw exactly what
+/// they draw when the class holds no fragments, the rows sum to the remaining
+/// fragments, and the report says what was left out. (The unchecked kernels
+/// disagree on such a class: Gibbs splits it uniformly, NUTS by abundance.)
+#[test]
+fn checked_dispatch_drops_classes_without_usable_weight() {
+    let _guard = lock();
+    for sampler in [PosteriorSampler::Nuts, PosteriorSampler::Gibbs] {
+        let opts = GibbsOptions::for_em(&EmOptions::default(), 200, 1)
+            .with_prior(Some(1.0))
+            .with_sampler(sampler);
+        let with = packed(
+            &[
+                (vec![0, 1], vec![0.5, 0.5], 100),
+                (vec![0, 1], vec![0.0, 0.0], 40),
+            ],
+            2,
+        );
+        let without = packed(
+            &[
+                (vec![0, 1], vec![0.5, 0.5], 100),
+                (vec![0, 1], vec![0.0, 0.0], 0),
+            ],
+            2,
+        );
+        let (eff, init) = ([100.0; 2], [50.0; 2]);
+        let (rows, report) = crate::try_posterior_sample(&with, &eff, &init, &opts, 7).unwrap();
+        assert_eq!((report.dropped_classes, report.dropped_fragments), (1, 40));
+        let (control, control_report) =
+            crate::try_posterior_sample(&without, &eff, &init, &opts, 7).unwrap();
+        assert_eq!(
+            (
+                control_report.dropped_classes,
+                control_report.dropped_fragments
+            ),
+            (0, 0)
+        );
+        assert_eq!(rows, control);
+        for row in &rows {
+            assert!((row.iter().sum::<f64>() - 100.0).abs() < 1e-6, "{row:?}");
+        }
     }
 }

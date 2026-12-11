@@ -183,6 +183,9 @@ the optimizer:
 
 `--gibbsPrior <F>` replaces that with a flat `F` per transcript, whatever the
 optimizer.
+A prior of 2^53 (about 9e15) or more is an error: at that size a
+64-bit number can no longer register one more fragment, so the samples could not
+reflect the reads.
 
 **The trade-off.** The prior matters mostly where the reads cannot tell
 transcripts apart. Suppose a transcript has `u` unique fragments and a sibling

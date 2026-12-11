@@ -74,6 +74,12 @@ The error model is trained on the reference sequences. `salmon quant -a aln.bam 
 - A reads-mode `--skipQuant` run's `meta_info.json` lists `range_factorization_bins` in the same position as every other run's. `num_valid_targets` and `num_decoy_targets` there are now counted from the rows actually written.
 - The summary log of a `--sketch` run reports `pseudo`, matching `meta_info.json`.
 
+### Replicate metadata and checks
+
+- `meta_info.json` records `replicate_seed` for runs that draw bootstrap replicates or Gibbs samples, and `posterior_sampler.chain_lengths` and `posterior_sampler.prior_unit` for Gibbs samples. Gibbs draws up to 8 chains, written one after another; `chain_lengths` says where each starts.
+- The posterior samples are checked before they are written: every value must be finite and non-negative, and each sample must sum to the fragments quantified. A run that fails the check exits with an error instead of writing the samples.
+- An equivalence class that holds fragments but gives every one of its transcripts a weight of zero is left out of the samples, with a warning, as it is left out of the point estimate. The Gibbs sampler used to split such a class evenly among its transcripts. No such class occurs in the test data sets.
+
 ### RAD fragment lengths
 
 A paired placement with a fragment length of 65,535 or more was stored as 65,535, which is also the marker for "no fragment length". It is now stored as 65,534. Only newly written RADs change.

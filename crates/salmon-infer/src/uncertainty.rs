@@ -504,6 +504,12 @@ pub struct SamplerReport {
     pub per_transcript_prior: bool,
     /// NUTS diagnostics (`None` for Gibbs)
     pub nuts: Option<crate::nuts::NutsStats>,
+    /// Classes with fragments but no usable weight, which
+    /// [`try_posterior_sample`] left out of the samples as the EM leaves them
+    /// out of the point estimate. 0 from the unchecked entry points.
+    pub dropped_classes: u64,
+    /// The fragments in those classes.
+    pub dropped_fragments: u64,
 }
 
 /// Exclusive upper bound on a transcript's prior mass for the posterior
@@ -514,8 +520,14 @@ pub const POSTERIOR_PRIOR_LIMIT: f64 = (1u64 << 53) as f64;
 
 /// Checked entry point for the CLI and callers with external packed inputs.
 /// The low-level kernels assume valid dimensions and sampler-ready raw weights.
-/// Reject positive-count classes without usable mass: the two kernels use
-/// different fallbacks for them. No RNG is consumed during validation.
+///
+/// A class that holds fragments but whose raw weights sum to nothing says
+/// every one of its transcripts has probability zero of producing them, so it
+/// carries no information about how to split them. The EM skips such a class
+/// (its fragments are not in the point estimate), and so do the samples drawn
+/// here: the class is sampled with a count of zero and reported in
+/// [`SamplerReport::dropped_classes`]. The unchecked kernels each have their
+/// own, different, fallback for it. No RNG is consumed during validation.
 pub fn try_posterior_sample(
     p: &PackedEqClasses,
     eff_lens: &[f64],
@@ -539,6 +551,7 @@ pub fn try_posterior_sample(
         return Err("invalid posterior input dimensions or missing raw class weights".into());
     }
     let mut total = 0u64;
+    let mut dropped: Vec<usize> = Vec::new();
     let mut active = vec![false; p.num_txps];
     for (ci, span) in p.starts.windows(2).enumerate() {
         if span[0] > span[1] || span[1] > p.labels.len() as u64 {
@@ -556,8 +569,11 @@ pub fn try_posterior_sample(
             active[t] = true;
             sum += w;
         }
-        if !sum.is_finite() || (p.counts[ci] > 0 && sum <= MIN_EQ_CLASS_WEIGHT) {
+        if !sum.is_finite() {
             return Err(format!("class {ci} has unusable total raw weight {sum}"));
+        }
+        if p.counts[ci] > 0 && sum <= MIN_EQ_CLASS_WEIGHT {
+            dropped.push(ci);
         }
         total = total
             .checked_add(p.counts[ci])
@@ -585,8 +601,25 @@ pub fn try_posterior_sample(
             }
         }
     }
-    let (samples, report) = posterior_sample(p, eff_lens, init_alphas, opts, seed);
-    let target = total as f64;
+    // Sample without the fragments of the classes that cannot place them.
+    // The copy is made only when there is such a class.
+    let dropped_fragments: u64 = dropped.iter().map(|&ci| p.counts[ci]).sum();
+    let without;
+    let p = if dropped.is_empty() {
+        p
+    } else {
+        let mut q = p.clone();
+        for &ci in &dropped {
+            q.counts[ci] = 0;
+        }
+        q.total_count -= dropped_fragments;
+        without = q;
+        &without
+    };
+    let (samples, mut report) = posterior_sample(p, eff_lens, init_alphas, opts, seed);
+    report.dropped_classes = dropped.len() as u64;
+    report.dropped_fragments = dropped_fragments;
+    let target = (total - dropped_fragments) as f64;
     for (i, row) in samples.iter().enumerate() {
         let mut mass = 0.0;
         for (t, &x) in row.iter().enumerate() {
@@ -636,6 +669,8 @@ pub fn posterior_sample(
         min_transcript_prior: opts.min_transcript_prior(),
         per_transcript_prior: opts.per_transcript_prior,
         nuts,
+        dropped_classes: 0,
+        dropped_fragments: 0,
     };
     (samples, report)
 }
