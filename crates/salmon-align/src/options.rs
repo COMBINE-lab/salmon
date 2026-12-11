@@ -185,8 +185,14 @@ pub struct InferenceOptions {
     /// number of posterior Gibbs samples to draw (`--numGibbsSamples`, 0 = off);
     /// ignored when `num_bootstraps > 0` (bootstrap takes precedence)
     pub num_gibbs_samples: u32,
-    /// Gibbs thinning factor (`--thinningFactor`, salmon default 16)
-    pub thinning_factor: u32,
+    /// thinning factor for the posterior samples (`--thinningFactor`), when
+    /// one was given. `None` takes the engine's own default
+    /// ([`salmon_infer::PosteriorSampler::default_thinning`]: 16 Gibbs rounds,
+    /// 1 NUTS sweep); read the value in force through [`Self::thinning`].
+    pub thinning_factor: Option<u32>,
+    /// the engine that draws the `num_gibbs_samples` posterior samples
+    /// (`--posteriorSampler`, default Gibbs)
+    pub posterior_sampler: salmon_infer::PosteriorSampler,
     /// `--dumpEq`: write `aux_info/eq_classes.txt.gz`, the equivalence classes
     /// the EM consumed, collapsed by transcript set. The classes are built by
     /// the quantification pass; a pass that only produces a RAD has none.
@@ -236,7 +242,8 @@ impl InferenceOptions {
             explicit_fld_args: ExplicitFldArgs::default(),
             num_bootstraps: 0,
             num_gibbs_samples: 0,
-            thinning_factor: 16,
+            thinning_factor: None,
+            posterior_sampler: salmon_infer::PosteriorSampler::Gibbs,
             dump_eq: false,
             dump_eq_weights: false,
             sig_digits: 3,
@@ -251,6 +258,22 @@ impl InferenceOptions {
             self.no_length_correction,
             self.no_effective_length_correction,
         )
+    }
+
+    /// The thinning factor in force: the explicit one, else the default of the
+    /// selected engine. The one place that default is resolved.
+    pub fn thinning(&self) -> u32 {
+        self.thinning_factor
+            .unwrap_or_else(|| self.posterior_sampler.default_thinning())
+    }
+
+    /// The posterior sampler's configuration for this run: engine, number of
+    /// samples, thinning and prior. The one place it is derived, so the check a
+    /// caller makes before any work ([`salmon_infer::GibbsOptions::check_sampler_prior`])
+    /// reads the same configuration [`quantify_rad`](crate::quantify_rad) samples with.
+    pub fn gibbs_options(&self) -> salmon_infer::GibbsOptions {
+        salmon_infer::GibbsOptions::for_em(&self.em, self.num_gibbs_samples, self.thinning())
+            .with_sampler(self.posterior_sampler)
     }
 
     /// Whether any of seq/GC/positional bias correction was requested.

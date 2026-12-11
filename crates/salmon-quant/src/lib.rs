@@ -52,7 +52,9 @@ use piscem_rs::mapping::hit_searcher::SkippingStrategy;
 pub use salmon_align::{InferenceOptions, ReadsInvocation};
 use salmon_core::{LibraryFormat, PhaseTimer, ReadType};
 use salmon_index::{RefseqLoad, SalmonIndex};
-pub use salmon_infer::{BootstrapMode, EmAccel, EmOptions, EmStop};
+pub use salmon_infer::{
+    BootstrapMode, EmAccel, EmOptions, EmStop, GibbsOptions, PosteriorSampler, SamplerPriorError,
+};
 use salmon_map::MapConfig;
 use salmon_model::{FragmentLengthDistribution, LibraryTypeDetector};
 pub use salmon_rad::ChunkCodec;

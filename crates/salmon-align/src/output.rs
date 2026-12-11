@@ -61,6 +61,64 @@ pub struct PosBiasShape {
     pub bins_per_class: usize,
 }
 
+/// `meta_info.json`'s record of the posterior-sampling engine.
+#[derive(Debug, Clone, Serialize)]
+pub struct PosteriorSamplerMeta {
+    /// `gibbs` or `nuts`
+    pub engine: &'static str,
+    pub num_samples: u32,
+    /// Gibbs rounds or NUTS sweeps between recorded samples
+    pub thinning_factor: u32,
+    /// the smallest per-transcript prior of the configuration
+    pub min_transcript_prior: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nuts: Option<NutsMeta>,
+}
+
+/// NUTS diagnostics (sampling sweeps; adaptation sweeps not counted).
+#[derive(Debug, Clone, Serialize)]
+pub struct NutsMeta {
+    pub warmup_sweeps: usize,
+    pub max_tree_depth: usize,
+    pub components: u64,
+    pub direct_components: u64,
+    pub blocks: u64,
+    pub nuts_blocks: u64,
+    pub diag_metric_blocks: u64,
+    pub gibbs_blocks: u64,
+    pub transitions: u64,
+    pub divergences: u64,
+    pub max_tree_depth_hits: u64,
+    pub mean_tree_depth: f64,
+    pub leapfrog_steps: u64,
+}
+
+impl From<&salmon_infer::SamplerReport> for PosteriorSamplerMeta {
+    fn from(r: &salmon_infer::SamplerReport) -> Self {
+        Self {
+            engine: r.sampler.as_str(),
+            num_samples: r.num_samples,
+            thinning_factor: r.thinning,
+            min_transcript_prior: r.min_transcript_prior,
+            nuts: r.nuts.as_ref().map(|n| NutsMeta {
+                warmup_sweeps: salmon_infer::NutsStats::warmup_sweeps(),
+                max_tree_depth: salmon_infer::NutsStats::max_tree_depth(),
+                components: n.components,
+                direct_components: n.direct_components,
+                blocks: n.blocks,
+                nuts_blocks: n.nuts_blocks,
+                diag_metric_blocks: n.diag_metric_blocks,
+                gibbs_blocks: n.gibbs_blocks,
+                transitions: n.transitions,
+                divergences: n.divergences,
+                max_tree_depth_hits: n.max_depth_hits,
+                mean_tree_depth: n.mean_tree_depth(),
+                leapfrog_steps: n.leapfrog_steps,
+            }),
+        }
+    }
+}
+
 /// `aux_info/meta_info.json`: everything a downstream tool or a human needs to
 /// judge the run — provenance, settings, counters, timing and diagnostics.
 ///
@@ -144,6 +202,13 @@ pub struct MetaInfo {
     /// member of an equivalence class truncated); normally 0.
     pub inference_truncated_mass: f64,
     pub num_bootstraps: u32,
+    /// which engine drew the Gibbs samples, with its settings and (for NUTS)
+    /// diagnostics; omitted when no Gibbs samples were drawn (a bootstrap run,
+    /// a run without replicates, a mapping-only run). `samp_type` stays
+    /// `"gibbs"` for either engine: the samples are posterior draws of the
+    /// same model, which is what tximport and fishpond key off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub posterior_sampler: Option<PosteriorSamplerMeta>,
     /// mapped fragments placed as orphans (only one mate mapped); omitted
     /// when the producer could not tally them
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -846,6 +911,7 @@ pub(crate) fn write_quant_outputs(
         num_decoy_fragments: res.provenance.counters.map_or(0, |c| c.num_decoy_fragments),
         inference_truncated_mass: res.inference_truncated_mass,
         num_bootstraps: res.bootstraps.len() as u32,
+        posterior_sampler: res.posterior_report.as_ref().map(Into::into),
         num_orphan: res.num_orphan,
         meta_info_complete: incomplete_meta_info_fields.is_empty(),
         incomplete_meta_info_fields,

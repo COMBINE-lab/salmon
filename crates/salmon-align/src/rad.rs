@@ -121,6 +121,48 @@ trait RadFragment {
     fn placements_into(&self, out: &mut Vec<RadPlacement>);
 }
 
+/// Summarise a posterior-sampling run in the log. For NUTS: what the blocks
+/// did and the transitions' health. Divergences and depth-cap hits never stop
+/// the run; they are reported here and in `meta_info.json`, with a warning
+/// when divergences are frequent enough to question the samples.
+fn log_sampler_report(r: &salmon_infer::SamplerReport) {
+    let Some(n) = &r.nuts else {
+        return;
+    };
+    tracing::info!(
+        "NUTS posterior sampler: {} samples (thinning {}) over {} components ({} drawn \
+         directly); {} blocks ({} NUTS, {} data-augmentation Gibbs); {} transitions, mean \
+         tree depth {:.2}, {} divergent, {} at the depth cap",
+        r.num_samples,
+        r.thinning,
+        n.components,
+        n.direct_components,
+        n.blocks,
+        n.nuts_blocks,
+        n.gibbs_blocks,
+        n.transitions,
+        n.mean_tree_depth(),
+        n.divergences,
+        n.max_depth_hits
+    );
+    if n.diag_metric_blocks > 0 {
+        tracing::debug!(
+            "NUTS: {} blocks had a Laplace precision that was not numerically positive \
+             definite and used the diagonal metric",
+            n.diag_metric_blocks
+        );
+    }
+    if n.divergences * 100 > n.transitions {
+        tracing::warn!(
+            "NUTS: {} of {} transitions diverged (more than 1%); the affected blocks may be \
+             under-explored. Consider the default Gibbs sampler (--posteriorSampler gibbs) \
+             for this sample.",
+            n.divergences,
+            n.transitions
+        );
+    }
+}
+
 fn mapping_type_to_status(frag_type: u8) -> MateStatus {
     use salmon_rad::frag_map_type::*;
     match frag_type {
@@ -2550,6 +2592,7 @@ pub fn quantify_rad(
         salmon_model::compute_length_quantiles(&lengths, salmon_model::NUM_LENGTH_CLASSES);
 
     let ambig = salmon_infer::ambiguity_counts(&packed);
+    let mut posterior_report = None;
     let bootstraps: Vec<Vec<f64>> = if opts.skip_quant {
         Vec::new()
     } else if opts.num_bootstraps > 0 {
@@ -2561,12 +2604,18 @@ pub fn quantify_rad(
             0x5A13_0000,
         )
     } else if opts.num_gibbs_samples > 0 {
-        let gopts = salmon_infer::GibbsOptions::for_em(
-            &opts.em,
-            opts.num_gibbs_samples,
-            opts.thinning_factor,
-        );
-        salmon_infer::gibbs_sample(&packed, &eff_lengths, &counts, &gopts, 0x6217_0000)
+        let gopts = opts.gibbs_options();
+        // The CLI rejects an unsupported engine/prior pairing before any work
+        // starts; a library caller that skipped that gets the same message
+        // here rather than the sampler's internal assertion.
+        if let Err(e) = gopts.check_sampler_prior() {
+            anyhow::bail!("{e}");
+        }
+        let (samples, report) =
+            salmon_infer::posterior_sample(&packed, &eff_lengths, &counts, &gopts, 0x6217_0000);
+        log_sampler_report(&report);
+        posterior_report = Some(report);
+        samples
     } else {
         Vec::new()
     };
@@ -2636,6 +2685,7 @@ pub fn quantify_rad(
         bias_dump,
         ambig,
         bootstraps,
+        posterior_report,
         em_iters,
         em_converged,
         em_components,

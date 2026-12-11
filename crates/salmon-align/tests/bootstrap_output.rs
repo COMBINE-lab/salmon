@@ -136,7 +136,7 @@ fn align_gibbs_output_aligns_with_quant_and_conserves_mass() {
     let out = tmp.path().join("gibbs");
     run(&sam, &out, |o| {
         o.inf.num_gibbs_samples = 16;
-        o.inf.thinning_factor = 8;
+        o.inf.thinning_factor = Some(8);
     });
     check(&out, 16);
 }

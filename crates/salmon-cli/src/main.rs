@@ -37,7 +37,7 @@ mod rad_source;
 
 use salmon_align::{BamInput, ExplicitFldArgs, FldPolicy, GenomeProjectOptions, InferenceOptions};
 use salmon_index::{build as build_index, IndexBuildOptions};
-use salmon_quant::{ChunkCodec, EmAccel, EmStop, MapOptions, ProgressCounters};
+use salmon_quant::{ChunkCodec, EmAccel, EmStop, MapOptions, PosteriorSampler, ProgressCounters};
 
 use rad_source::{RadPlacement, RadSource};
 
@@ -197,6 +197,27 @@ impl From<EmAccelArg> for EmAccel {
     }
 }
 
+/// CLI surface for [`PosteriorSampler`]: the engine that draws the
+/// `--numGibbsSamples` posterior samples.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum PosteriorSamplerArg {
+    /// salmon's data-augmentation Gibbs sampler (the default).
+    Gibbs,
+    /// Blocked No-U-Turn (Hamiltonian Monte Carlo) sampler: the same posterior,
+    /// mixing that Gibbs cannot reach on highly expressed families of
+    /// near-identical isoforms. Needs a per-transcript prior of at least 0.5.
+    Nuts,
+}
+
+impl From<PosteriorSamplerArg> for PosteriorSampler {
+    fn from(a: PosteriorSamplerArg) -> Self {
+        match a {
+            PosteriorSamplerArg::Gibbs => PosteriorSampler::Gibbs,
+            PosteriorSamplerArg::Nuts => PosteriorSampler::Nuts,
+        }
+    }
+}
+
 /// CLI surface for [`EmStop`]: when an unaccelerated EM/VBEM run stops.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum EmStopArg {
@@ -261,6 +282,21 @@ fn resolve_vb_prior(given: Option<f64>, per_nucleotide: bool) -> f64 {
     } else {
         DEFAULT_VB_PRIOR
     })
+}
+
+/// Refuse a posterior-sampling engine that cannot sample the prior this run
+/// would give it, with the explanation to show the user. The configuration is
+/// the one the quantifier itself samples with
+/// ([`InferenceOptions::gibbs_options`]), so the check reads the *resolved*
+/// prior (whatever produced it), not the raw flags. Nothing to check when no
+/// Gibbs samples will be drawn.
+fn check_posterior_sampler(inf: &InferenceOptions) -> Result<()> {
+    if inf.num_gibbs_samples == 0 || inf.skip_quant {
+        return Ok(());
+    }
+    inf.gibbs_options()
+        .check_sampler_prior()
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Minimum EM/VBEM iterations under the global stopping rule (salmon 1.x's).
@@ -756,6 +792,16 @@ struct QuantArgs {
     /// `--bamCompressThreads` without `--writeBam` already hard-errors.
     #[arg(long = "thinningFactor", value_parser = clap::value_parser!(u32).range(1..))]
     thinning_factor: Option<u32>,
+    /// Engine that draws the --numGibbsSamples posterior samples: `gibbs`
+    /// (default) or `nuts`, a blocked No-U-Turn sampler that draws the same
+    /// posterior and mixes where Gibbs cannot (highly expressed families of
+    /// near-identical isoforms). NUTS needs a per-transcript prior of at least
+    /// 0.5, so it cannot be combined with --useEM, --meta or a small
+    /// --perNucleotidePrior. Default --thinningFactor: 16 for gibbs, 1 for nuts.
+    ///
+    /// Option-typed so passing it without --numGibbsSamples can be reported.
+    #[arg(long = "posteriorSampler", value_enum)]
+    posterior_sampler: Option<PosteriorSamplerArg>,
     /// (Long reads) Oxford Nanopore model — not supported; use oarfish instead.
     #[arg(long = "ont")]
     ont: bool,
@@ -1424,7 +1470,12 @@ fn inference_options(args: &QuantArgs) -> InferenceOptions {
     };
     inf.num_bootstraps = args.num_bootstraps;
     inf.num_gibbs_samples = args.num_gibbs_samples;
-    inf.thinning_factor = args.thinning_factor.unwrap_or(16);
+    // The engine and an explicit thinning factor; the thinning default depends
+    // on the engine and is resolved by `InferenceOptions::thinning`.
+    inf.thinning_factor = args.thinning_factor;
+    inf.posterior_sampler = args
+        .posterior_sampler
+        .map_or(PosteriorSampler::Gibbs, Into::into);
     inf.dump_eq = args.dump_eq;
     inf.dump_eq_weights = args.dump_eq_weights;
     inf.sig_digits = args.sig_digits;
@@ -1657,12 +1708,18 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     }
     check_quant_args(&args)?;
     let nthreads = init_thread_pool(args.threads)?;
-    let gene_map = load_gene_map(args.gene_map.clone(), args.ignore_tx_version)?;
-    check_removed_online_flags(&args)?;
-
     // Every inference flag is forwarded here, once, for whichever input mode
     // the flags select.
     let mut inf = inference_options(&args);
+    // Whether the posterior-sampling engine can sample the prior this run
+    // would give it is settled here, before any mode dispatch, so every driver
+    // shares the check and an unsupported pairing fails before any index is
+    // loaded or read is mapped.
+    check_posterior_sampler(&inf)?;
+    let gene_map = load_gene_map(args.gene_map.clone(), args.ignore_tx_version)?;
+    check_removed_online_flags(&args)?;
+    warn_inert_sampler_flags(&args);
+
     if inf.em.use_vbem && args.em_accel == EmAccelArg::Daarem {
         anyhow::bail!(
             "--emAccel daarem requires plain EM (--useEM or --meta); with VBEM, the \
@@ -1698,6 +1755,19 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
         keep_rad: args.keep_rad,
     };
     rad_source::run(source, &inf, &args.output, &placement, gene_map.as_ref())
+}
+
+/// Name the posterior-sampler flags that have nothing to act on, whatever the
+/// input mode.
+fn warn_inert_sampler_flags(args: &QuantArgs) {
+    if args.posterior_sampler.is_some() && args.num_gibbs_samples == 0 {
+        warn_inert_in_mode(
+            "a run without Gibbs sampling",
+            Some(("selects", "select")),
+            "the engine that draws Gibbs samples, which needs --numGibbsSamples",
+            &[("--posteriorSampler", true)],
+        );
+    }
 }
 
 /// Check stable, single-writer paths before any directory creation, table
@@ -3222,7 +3292,8 @@ mod tests {
         assert_eq!(q.fld_policy, FldPolicy::Derive);
         assert!(q.explicit_fld_args.mean && q.explicit_fld_args.sd && q.explicit_fld_args.max);
         assert_eq!(q.num_bootstraps, 11);
-        assert_eq!(q.thinning_factor, 9);
+        assert_eq!(q.thinning_factor, Some(9));
+        assert_eq!(q.thinning(), 9);
         assert!(q.dump_eq);
         assert!(q.dump_eq_weights);
         assert_eq!(q.sig_digits, 5);
@@ -3230,9 +3301,22 @@ mod tests {
 
         // The two posterior samplers are mutually exclusive on the command
         // line, so the Gibbs count and the library type get a parse of their own.
-        let args = quant_args(&["--numGibbsSamples", "23", "--meta"]).unwrap();
+        let args = quant_args(&[
+            "--numGibbsSamples",
+            "23",
+            "--meta",
+            "--posteriorSampler",
+            "nuts",
+        ])
+        .unwrap();
         let q = inference_options(&args);
         assert_eq!(q.num_gibbs_samples, 23);
+        assert_eq!(q.posterior_sampler, PosteriorSampler::Nuts);
+        // no explicit --thinningFactor: the engine's default, resolved in one place
+        assert_eq!(q.thinning_factor, None);
+        assert_eq!(q.thinning(), PosteriorSampler::Nuts.default_thinning());
+        assert_eq!(q.gibbs_options().thinning, 1);
+        assert_eq!(q.gibbs_options().sampler, PosteriorSampler::Nuts);
         assert!(!q.em.use_vbem);
         assert_eq!(q.range_factorization_bins, 0);
         let mut argv = vec![
@@ -3287,12 +3371,41 @@ mod tests {
         assert_eq!(q.num_bootstraps, d.num_bootstraps);
         assert_eq!(q.num_gibbs_samples, d.num_gibbs_samples);
         assert_eq!(q.thinning_factor, d.thinning_factor);
+        assert_eq!(q.thinning(), 16);
+        assert_eq!(q.posterior_sampler, d.posterior_sampler);
         assert_eq!(
             (q.dump_eq, q.dump_eq_weights),
             (d.dump_eq, d.dump_eq_weights)
         );
         assert_eq!(q.sig_digits, d.sig_digits);
         assert_eq!(q.skip_quant, d.skip_quant);
+    }
+
+    /// An engine that cannot sample the resolved prior is refused up front,
+    /// with the explanation; nothing is checked when no samples are drawn.
+    #[test]
+    fn posterior_sampler_prior_is_checked_up_front() {
+        let check = |extra: &[&str]| {
+            check_posterior_sampler(&inference_options(&quant_args(extra).unwrap()))
+        };
+        const NUTS: [&str; 4] = ["--posteriorSampler", "nuts", "--numGibbsSamples", "10"];
+        let nuts = |extra: &[&str]| check(&[&NUTS[..], extra].concat());
+        // VBEM per transcript: max(1, vbPrior) is always supported
+        assert!(nuts(&["--vbPrior", "0.01"]).is_ok());
+        // plain EM (--useEM / --meta): 1e-3
+        let e = nuts(&["--useEM"]).unwrap_err();
+        assert!(e.to_string().contains("--useEM"), "{e}");
+        assert!(nuts(&["--meta"]).is_err());
+        // per nucleotide at the default 1e-5
+        let e = nuts(&["--perNucleotidePrior"]).unwrap_err();
+        assert!(e.to_string().contains("--perNucleotidePrior"), "{e}");
+        assert!(nuts(&["--perNucleotidePrior", "--vbPrior", "0.5"]).is_ok());
+        // nothing drawn, nothing to check
+        assert!(check(&["--posteriorSampler", "nuts", "--useEM"]).is_ok());
+        assert!(nuts(&["--useEM", "--skipQuant"]).is_ok());
+        // Gibbs samples any prior
+        assert!(check(&["--numGibbsSamples", "10", "--useEM"]).is_ok());
+        assert!(check(&["--numGibbsSamples", "10", "--perNucleotidePrior"]).is_ok());
     }
 
     /// The per-mode exceptions are few and deliberate: each mode switches off

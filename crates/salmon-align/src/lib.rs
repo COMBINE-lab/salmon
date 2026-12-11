@@ -126,6 +126,9 @@ pub struct AlignQuantResult {
     /// posterior samples (bootstrap or Gibbs), one abundance vector each; empty
     /// when neither was requested. Length is `num_refs`, matching `quant.sf` rows.
     pub bootstraps: Vec<Vec<f64>>,
+    /// what the posterior sampler (`--numGibbsSamples`) did; `None` when no
+    /// Gibbs samples were drawn
+    pub posterior_report: Option<salmon_infer::SamplerReport>,
     /// EM/VBEM convergence: iterations run and whether the relative-difference
     /// criterion was met before `max_iter`
     pub em_iters: u32,
