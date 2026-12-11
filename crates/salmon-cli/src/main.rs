@@ -1793,6 +1793,16 @@ fn check_quant_args(args: &QuantArgs) -> Result<()> {
         );
     }
 
+    if args.alignments.is_some()
+        && args.annotation.is_none()
+        && args.error_model
+        && args.targets.is_none()
+    {
+        anyhow::bail!(
+            "--errorModel with transcriptome alignments requires -t/--targets <transcripts.fa>"
+        );
+    }
+
     // Bias correction reads the reference sequence at each alignment's position,
     // and a BAM carries only reference names and lengths — so alignment input
     // needs `-t`. The default (deterministic) `-a` path only discovered this
