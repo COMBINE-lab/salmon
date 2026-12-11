@@ -505,8 +505,8 @@ pub struct SamplerReport {
     /// NUTS diagnostics (`None` for Gibbs)
     pub nuts: Option<crate::nuts::NutsStats>,
     /// Classes with fragments but no usable weight, which
-    /// [`try_posterior_sample`] left out of the samples as the EM leaves them
-    /// out of the point estimate. 0 from the unchecked entry points.
+    /// [`try_posterior_sample`] left out of the samples. 0 from the unchecked
+    /// entry points.
     pub dropped_classes: u64,
     /// The fragments in those classes.
     pub dropped_fragments: u64,
@@ -521,13 +521,22 @@ pub const POSTERIOR_PRIOR_LIMIT: f64 = (1u64 << 53) as f64;
 /// Checked entry point for the CLI and callers with external packed inputs.
 /// The low-level kernels assume valid dimensions and sampler-ready raw weights.
 ///
-/// A class that holds fragments but whose raw weights sum to nothing says
-/// every one of its transcripts has probability zero of producing them, so it
-/// carries no information about how to split them. The EM skips such a class
-/// (its fragments are not in the point estimate), and so do the samples drawn
-/// here: the class is sampled with a count of zero and reported in
+/// A class that holds fragments, lists more than one transcript (or none) and
+/// whose raw weights sum to at most [`f64::MIN_POSITIVE`] gives every one of
+/// its transcripts probability zero of producing those fragments, so it
+/// carries no information about how to split them. It is excluded, labels
+/// included, before either kernel determines which transcripts are active,
+/// so the samples are exactly those of the input without the class; see
 /// [`SamplerReport::dropped_classes`]. The unchecked kernels each have their
-/// own, different, fallback for it. No RNG is consumed during validation.
+/// own, different, fallback for it.
+///
+/// This follows the EM, which skips an ambiguous class when its denominator
+/// vanishes and assigns a single-transcript class whatever its weight (such a
+/// class is kept here too). The two are not identical in every case: the EM
+/// tests `abundance × combined weight`, which depends on its current state and
+/// on the combined rather than the raw weights, so for weights that are
+/// positive but subnormal the EM can keep fragments that are excluded here.
+/// Validation consumes no RNG.
 pub fn try_posterior_sample(
     p: &PackedEqClasses,
     eff_lens: &[f64],
@@ -572,7 +581,10 @@ pub fn try_posterior_sample(
         if !sum.is_finite() {
             return Err(format!("class {ci} has unusable total raw weight {sum}"));
         }
-        if p.counts[ci] > 0 && sum <= MIN_EQ_CLASS_WEIGHT {
+        // A class of exactly one transcript needs no weight: its fragments can
+        // only go to that transcript, which is where the EM and both kernels
+        // put them. Any other class without usable weight is excluded.
+        if p.counts[ci] > 0 && sum <= MIN_EQ_CLASS_WEIGHT && span[1] - span[0] != 1 {
             dropped.push(ci);
         }
         total = total
@@ -582,6 +594,56 @@ pub fn try_posterior_sample(
     if total != p.total_count {
         return Err("posterior count total disagrees with the classes".into());
     }
+    let dropped_fragments: u64 = dropped.iter().map(|&ci| p.counts[ci]).sum();
+    // Both samplers derive active transcripts from labels, including those
+    // in classes with count zero. Compact the exceptional input once.
+    let without;
+    let p = if dropped.is_empty() {
+        p
+    } else {
+        let removed: u64 = dropped
+            .iter()
+            .map(|&ci| p.starts[ci + 1] - p.starts[ci])
+            .sum();
+        let keep = p.labels.len() - removed as usize;
+        let classes = p.counts.len() - dropped.len();
+        let mut q = PackedEqClasses {
+            num_txps: p.num_txps,
+            total_count: total - dropped_fragments,
+            starts: Vec::with_capacity(classes + 1),
+            counts: Vec::with_capacity(classes),
+            labels: Vec::with_capacity(keep),
+            weights: Vec::with_capacity(keep),
+            // Preserve the aligned EM array when the caller supplied it.
+            combined: Vec::with_capacity(if p.combined.len() == p.labels.len() {
+                keep
+            } else {
+                0
+            }),
+        };
+        q.starts.push(0);
+        active.fill(false);
+        let mut skip = dropped.iter().copied().peekable();
+        for (ci, span) in p.starts.windows(2).enumerate() {
+            if skip.next_if_eq(&ci).is_some() {
+                continue;
+            }
+            let range = span[0] as usize..span[1] as usize;
+            let labels = &p.labels[range.clone()];
+            for &t in labels {
+                active[t as usize] = true;
+            }
+            q.labels.extend_from_slice(labels);
+            if p.combined.len() == p.labels.len() {
+                q.combined.extend_from_slice(&p.combined[range.clone()]);
+            }
+            q.weights.extend_from_slice(&p.weights[range]);
+            q.counts.push(p.counts[ci]);
+            q.starts.push(q.labels.len() as u64);
+        }
+        without = q;
+        &without
+    };
     for (t, &len) in eff_lens.iter().enumerate() {
         if !len.is_finite() || len < 0.0 || !init_alphas[t].is_finite() || init_alphas[t] < 0.0 {
             return Err(format!(
@@ -601,21 +663,6 @@ pub fn try_posterior_sample(
             }
         }
     }
-    // Sample without the fragments of the classes that cannot place them.
-    // The copy is made only when there is such a class.
-    let dropped_fragments: u64 = dropped.iter().map(|&ci| p.counts[ci]).sum();
-    let without;
-    let p = if dropped.is_empty() {
-        p
-    } else {
-        let mut q = p.clone();
-        for &ci in &dropped {
-            q.counts[ci] = 0;
-        }
-        q.total_count -= dropped_fragments;
-        without = q;
-        &without
-    };
     let (samples, mut report) = posterior_sample(p, eff_lens, init_alphas, opts, seed);
     report.dropped_classes = dropped.len() as u64;
     report.dropped_fragments = dropped_fragments;

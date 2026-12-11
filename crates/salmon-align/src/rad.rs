@@ -129,8 +129,7 @@ fn log_sampler_report(r: &salmon_infer::SamplerReport) {
     if r.dropped_classes > 0 {
         tracing::warn!(
             "posterior samples: {} fragments in {} equivalence classes have no usable weight \
-             for any of their transcripts and are left out of the samples, as they are left \
-             out of the point estimate",
+             for any of their transcripts and are left out of the samples",
             r.dropped_fragments,
             r.dropped_classes
         );

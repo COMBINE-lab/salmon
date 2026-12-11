@@ -75,8 +75,19 @@ pub struct PosteriorSamplerMeta {
     pub thinning_factor: u32,
     /// the smallest per-transcript prior of the configuration
     pub min_transcript_prior: f64,
+    /// equivalence classes left out of the samples because no transcript of
+    /// theirs had usable weight; written only when there are any
+    #[serde(skip_serializing_if = "is_zero")]
+    pub dropped_classes: u64,
+    /// the fragments in those classes; written only when there are any
+    #[serde(skip_serializing_if = "is_zero")]
+    pub dropped_fragments: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nuts: Option<NutsMeta>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// NUTS diagnostics (sampling sweeps; adaptation sweeps not counted).
@@ -110,6 +121,8 @@ impl From<&salmon_infer::SamplerReport> for PosteriorSamplerMeta {
             num_samples: r.num_samples,
             thinning_factor: r.thinning,
             min_transcript_prior: r.min_transcript_prior,
+            dropped_classes: r.dropped_classes,
+            dropped_fragments: r.dropped_fragments,
             nuts: r.nuts.as_ref().map(|n| NutsMeta {
                 warmup_sweeps: salmon_infer::NutsStats::warmup_sweeps(),
                 max_tree_depth: salmon_infer::NutsStats::max_tree_depth(),
@@ -994,4 +1007,37 @@ pub(crate) fn write_quant_outputs(
             frag_len_sd: res.frag_len_sd,
         },
     })
+}
+
+#[cfg(test)]
+mod posterior_meta_tests {
+    use super::*;
+
+    /// The discard counts appear in `meta_info.json` only when something was
+    /// left out, so ordinary runs keep the same keys.
+    #[test]
+    fn discard_counts_are_written_only_when_nonzero() {
+        let mut m = PosteriorSamplerMeta {
+            engine: "gibbs",
+            chain_lengths: vec![2],
+            prior_unit: "transcript",
+            num_samples: 2,
+            thinning_factor: 16,
+            min_transcript_prior: 1.0,
+            dropped_classes: 0,
+            dropped_fragments: 0,
+            nuts: None,
+        };
+        let v = serde_json::to_value(&m).unwrap();
+        assert!(v.get("dropped_classes").is_none() && v.get("dropped_fragments").is_none());
+        (m.dropped_classes, m.dropped_fragments) = (1, 40);
+        let v = serde_json::to_value(&m).unwrap();
+        assert_eq!(
+            (
+                v["dropped_classes"].as_u64(),
+                v["dropped_fragments"].as_u64()
+            ),
+            (Some(1), Some(40))
+        );
+    }
 }

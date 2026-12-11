@@ -718,11 +718,8 @@ fn checked_dispatch_rejects_invalid_inputs_and_prior_overflow() {
     }
 }
 
-/// A class with fragments but no usable weight is left out of the samples, as
-/// the EM leaves it out of the point estimate: both engines draw exactly what
-/// they draw when the class holds no fragments, the rows sum to the remaining
-/// fragments, and the report says what was left out. (The unchecked kernels
-/// disagree on such a class: Gibbs splits it uniformly, NUTS by abundance.)
+/// Compare to actual removal, including a label that appears only
+/// in the discarded class. A zero count would leave that label active.
 #[test]
 fn checked_dispatch_drops_classes_without_usable_weight() {
     let _guard = lock();
@@ -732,19 +729,13 @@ fn checked_dispatch_drops_classes_without_usable_weight() {
             .with_sampler(sampler);
         let with = packed(
             &[
+                (vec![0, 2], vec![0.0, 0.0], 40),
                 (vec![0, 1], vec![0.5, 0.5], 100),
-                (vec![0, 1], vec![0.0, 0.0], 40),
             ],
-            2,
+            3,
         );
-        let without = packed(
-            &[
-                (vec![0, 1], vec![0.5, 0.5], 100),
-                (vec![0, 1], vec![0.0, 0.0], 0),
-            ],
-            2,
-        );
-        let (eff, init) = ([100.0; 2], [50.0; 2]);
+        let without = packed(&[(vec![0, 1], vec![0.5, 0.5], 100)], 3);
+        let (eff, init) = ([100.0; 3], [50.0, 50.0, 0.0]);
         let (rows, report) = crate::try_posterior_sample(&with, &eff, &init, &opts, 7).unwrap();
         assert_eq!((report.dropped_classes, report.dropped_fragments), (1, 40));
         let (control, control_report) =
@@ -758,7 +749,34 @@ fn checked_dispatch_drops_classes_without_usable_weight() {
         );
         assert_eq!(rows, control);
         for row in &rows {
+            assert_eq!(row[2], 0.0);
             assert!((row.iter().sum::<f64>() - 100.0).abs() < 1e-6, "{row:?}");
+        }
+    }
+}
+
+/// A single-transcript class is kept whatever its weight: its fragments have
+/// only one place to go, in the EM and in both kernels. The checked entry
+/// draws what the unchecked one draws, nothing is reported as left out, and
+/// the rows sum to every fragment.
+#[test]
+fn checked_dispatch_keeps_single_transcript_classes_without_weight() {
+    let _guard = lock();
+    for sampler in [PosteriorSampler::Nuts, PosteriorSampler::Gibbs] {
+        let opts = GibbsOptions::for_em(&EmOptions::default(), 50, 1)
+            .with_prior(Some(1.0))
+            .with_sampler(sampler);
+        let p = packed(
+            &[(vec![2], vec![0.0], 40), (vec![0, 1], vec![0.5, 0.5], 100)],
+            3,
+        );
+        let (eff, init) = ([100.0; 3], [50.0, 50.0, 40.0]);
+        let (rows, report) = crate::try_posterior_sample(&p, &eff, &init, &opts, 7).unwrap();
+        assert_eq!((report.dropped_classes, report.dropped_fragments), (0, 0));
+        assert_eq!(rows, crate::posterior_sample(&p, &eff, &init, &opts, 7).0);
+        for row in &rows {
+            assert!(row[2] > 0.0);
+            assert!((row.iter().sum::<f64>() - 140.0).abs() < 1e-6, "{row:?}");
         }
     }
 }
