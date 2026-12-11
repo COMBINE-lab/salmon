@@ -119,7 +119,7 @@ pub fn write_mapping_outputs(
         num_orphan: Some(res.num_orphan),
         meta_info_complete: missing_meta_info_fields.is_empty(),
         incomplete_meta_info_fields: missing_meta_info_fields,
-        range_factorization_bins_mapping_only: Some(inf.range_factorization_bins),
+        range_factorization_bins: inf.range_factorization_bins,
         // The rough bias-seed EM, when it ran: the only iterations this pass
         // performs.
         num_em_iterations: res.em_iters,

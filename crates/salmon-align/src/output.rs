@@ -151,10 +151,7 @@ pub struct MetaInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub num_orphan: Option<u64>,
     /// range-factorization bins used for equivalence classes (0 = disabled).
-    /// `Some` for every run but the reads mapping-only one, which sets
-    /// [`Self::range_factorization_bins_mapping_only`] instead.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub range_factorization_bins: Option<u32>,
+    pub range_factorization_bins: u32,
     /// whether every field here is a true observation of the run.
     ///
     /// `false` means an input did not record something: a RAD that does not
@@ -171,18 +168,6 @@ pub struct MetaInfo {
     /// omitted when the fragments did not come from an alignment file
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub alignment_provenance: Vec<SourceProgram>,
-    /// The same key as [`Self::range_factorization_bins`], three positions
-    /// later. The mapping-only `meta_info.json` (a reads-mode `--skipQuant`
-    /// run) came from a second copy of this struct that declared the field
-    /// here, and that file's key order is kept byte for byte. Exactly one of
-    /// the two is `Some`. JSON readers cannot tell the difference; removing
-    /// this field (and making the other a plain `u32`) is all it takes to
-    /// give every run the same key order.
-    #[serde(
-        rename = "range_factorization_bins",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub range_factorization_bins_mapping_only: Option<u32>,
     /// EM/VBEM convergence. For a mapping-only run these describe the rough
     /// bias-seed EM (0 iterations when it did not run), the only one there is.
     pub num_em_iterations: u32,
@@ -867,8 +852,7 @@ pub(crate) fn write_quant_outputs(
         meta_info_complete: incomplete_meta_info_fields.is_empty(),
         incomplete_meta_info_fields,
         alignment_provenance,
-        range_factorization_bins: Some(opts.range_factorization_bins),
-        range_factorization_bins_mapping_only: None,
+        range_factorization_bins: opts.range_factorization_bins,
         num_em_iterations: res.em_iters,
         em_converged: res.em_converged,
         em_components: res.em_components.as_ref().map(|c| c.to_meta()),
