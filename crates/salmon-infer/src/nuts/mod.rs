@@ -13,8 +13,9 @@
 //! sweeps on families such as *ACTG1*, *IGHG1*, *RPS\** and *HLA-DRB1*: a
 //! thinning factor of 16 cannot reach that.
 //!
-//! This engine samples the **same posterior** (see [`model`] for the
-//! change of coordinates) with Hamiltonian Monte Carlo, which moves along
+//! This engine samples the **same posterior** (in coordinates where every
+//! transcript's rate is 1: `ν_t = (0.1 + effLen_t) μ_t`, class weights
+//! `w / (0.1 + effLen)`) with Hamiltonian Monte Carlo, which moves along
 //! correlated directions in one trajectory. Per connected component:
 //!
 //! 1. find the mode in `log ν` (a fixed-point iteration);
@@ -59,18 +60,32 @@ use crate::uncertainty::{block_rng, GibbsOptions};
 
 /// The smallest per-transcript prior (pseudo-fragments) NUTS supports.
 ///
-/// Evidence (blocked-NUTS prototype, 10M-read human simulation, every
-/// multi-transcript component, 4 chains × 500 draws; exact quadrature on the
-/// two-transcript components and a 4 × 1500-sweep Gibbs reference for the
-/// rest):
+/// Evidence: this engine on a 10M-fragment human simulation (GENCODE, every
+/// multi-transcript component, 4 chains × 500 sweeps per prior), compared
+/// with exact quadrature on the 3,794 transcripts of two-transcript components
+/// and with a long Gibbs reference (4 chains × 10,000–20,000 sweeps) on all
+/// 468,663 transcripts of multi-transcript components. `z` is a difference
+/// standardised by both runs' Monte Carlo error (for variances with a
+/// Gaussian standard error, which overstates |z| for skewed posteriors in
+/// every comparison alike).
 ///
-/// * prior 1 and 0.5: posterior means and variances agree with quadrature and
-///   with the long Gibbs reference within Monte Carlo error (the same fraction
-///   of |z| > 3 as two independent Gibbs runs), no divergences of note;
-/// * prior 0.25: marginal — the near-zero tails of transcripts without unique
-///   fragments start to be under-sampled;
-/// * prior 0.1 and 1e-3: wrong — most of such a transcript's mass sits against
-///   zero, NUTS diverges there and the posterior means are biased.
+/// | prior | means vs quadrature: \|z\|>3, rms | variances vs Gibbs: \|z\|>5, sd ratio 5–95% | leapfrogs/chain |
+/// |---|---|---|---|
+/// | 1    | 0.42%, 1.03 | 1.1%, 0.94–1.06 | 148M |
+/// | 0.5  | 0.40%, 1.02 | 3.0%, 0.92–1.08 | 187M |
+/// | 0.25 | 0.63%, 1.06 | (no reference)  | 286M |
+/// | 0.1  | 0.69%, 1.08 | 19%, 0.83–1.18  | 722M |
+///
+/// Down to 0.5 the posterior means match quadrature as well as the Gibbs
+/// reference does (0.26–0.45% beyond 3σ) and variances agree with it as
+/// closely as two exact samplers can given the reference's own slow mixing.
+/// At 0.25 the variance tails against quadrature double (|z| > 5: 2.1% against
+/// 0.9% at 0.5) and the cost rises; at 0.1 trees hit the depth cap about
+/// 22,000 times per 500 sweeps, the cost is five times that at prior 1, and
+/// one transcript in ten has a posterior sd more than 17% away from the
+/// reference's. Under a prior this sparse such a transcript's
+/// density diverges at zero with most of its mass piled against it, which no
+/// smooth reparameterisation makes easy for Hamiltonian dynamics.
 ///
 /// salmon's defaults put the Gibbs prior at `max(1, vbPrior)` per transcript
 /// under VBEM, which is always above this floor.
