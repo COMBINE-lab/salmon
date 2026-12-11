@@ -1961,7 +1961,7 @@ impl salmon_core::RefProvider for SalmonIndex {
             // (== 0): keep the old behavior — everything from `first_decoy_index`
             // on is a decoy.
             Some(fdi) if self.info.num_decoys == 0 => t >= fdi,
-            Some(fdi) => t >= fdi && t < fdi + self.info.num_decoys,
+            Some(fdi) => t >= fdi && t - fdi < self.info.num_decoys,
             None => false,
         }
     }

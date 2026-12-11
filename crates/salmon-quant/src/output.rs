@@ -205,5 +205,6 @@ mod tests {
     fn clamps_out_of_range_decoy_block() {
         // num_decoys overshooting total must not panic or emit phantom rows.
         assert_eq!(rows(5, Some(3), 99), vec![0, 1, 2]);
+        assert_eq!(rows(5, Some(3), usize::MAX), vec![0, 1, 2]);
     }
 }

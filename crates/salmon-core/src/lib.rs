@@ -105,7 +105,7 @@ pub fn quant_row_indices(
 ) -> impl Iterator<Item = usize> {
     let fdi = first_decoy_index.unwrap_or(total).min(total);
     let decoy_end = match first_decoy_index {
-        Some(_) if num_decoys > 0 => (fdi + num_decoys).min(total),
+        Some(_) if num_decoys > 0 => fdi.saturating_add(num_decoys).min(total),
         _ => total,
     };
     (0..fdi).chain(decoy_end..total)
