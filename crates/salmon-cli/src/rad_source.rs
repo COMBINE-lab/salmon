@@ -166,7 +166,21 @@ impl RadSource {
     ///
     /// A reads run that stops here (`--skipQuant`) also writes its
     /// mapping-only metadata: the mapping pass is then the run's last pass.
-    fn produce(&mut self, inf: &InferenceOptions, rad_path: &Path) -> Result<Produced> {
+    fn produce(
+        &mut self,
+        inf: &InferenceOptions,
+        rad_path: &Path,
+        publish_to: Option<&Path>,
+    ) -> Result<Produced> {
+        // Publish a kept automatic RAD as soon as its writer has finalized
+        // it. A reads-only summary must never precede this rename.
+        let publish = || -> Result<()> {
+            if let Some(dest) = publish_to {
+                std::fs::rename(rad_path, dest)
+                    .with_context(|| format!("publishing RAD {}", dest.display()))?;
+            }
+            Ok(())
+        };
         match self {
             RadSource::Reads { map, spinner } => {
                 // The mapping pass returns its counters and writes no
@@ -174,6 +188,7 @@ impl RadSource {
                 // once, at the end. Only when mapping is the whole run is
                 // this pass's own account the run's output.
                 let res = map_to_rad(map, inf, rad_path)?;
+                publish()?;
                 if inf.skip_quant {
                     info!("writing results to {}", map.output_dir.display());
                     salmon_quant::write_mapping_outputs(map, inf, &res)?;
@@ -194,6 +209,7 @@ impl RadSource {
             RadSource::TranscriptomeBam { input, codec } => {
                 let start_time = salmon_align::asctime_now();
                 let summary = write_alignment_rad(input, inf, rad_path, *codec)?;
+                publish()?;
                 info!(
                     "deterministic: wrote {} / {} fragments ({:.2}%) to the intermediate RAD; quantifying",
                     summary.num_mapped,
@@ -224,6 +240,7 @@ impl RadSource {
             RadSource::GenomeBam { project, .. } => {
                 let start_time = salmon_align::asctime_now();
                 let art = project_genome_bam_to_rad(project, inf, rad_path)?;
+                publish()?;
                 info!(
                     "projected {} / {} read groups ({:.2}%) onto {} annotated transcripts; quantifying",
                     art.num_mapped,
@@ -389,20 +406,35 @@ pub(crate) fn run(
     let mut run = QuantRun::new(source.run_input(), out_dir.to_path_buf());
 
     let rad = RadFile::locate(&source, inf, out_dir, placement)?;
-    let rad_path = rad.path.as_path();
+    // Isolate automatic output, including the writer's partial file, from
+    // any RAD a previous run published in the same directory. The temporary
+    // directory owns everything to clean up on every ordinary return path.
+    let staging = if rad.user_named {
+        None
+    } else {
+        let parent = rad.path.parent().expect("automatic RAD has a parent");
+        Some(
+            tempfile::Builder::new()
+                .prefix(".salmon-rad-")
+                .tempdir_in(parent)
+                .with_context(|| format!("staging a RAD in {}", parent.display()))?,
+        )
+    };
+    let mut rad_path = match &staging {
+        Some(dir) => dir.path().join("mappings.rad"),
+        None => rad.path.clone(),
+    };
     remove_previous_quant_files(out_dir)?;
 
     // ---- phase 1: produce the RAD ------------------------------------------
     if rad.produced_here {
-        let produced = match source.produce(inf, rad_path) {
-            Ok(p) => p,
-            Err(e) => {
-                if !rad.user_named {
-                    cleanup_intermediate_rad(rad_path);
-                }
-                return Err(e).context(source.produce_failed());
-            }
-        };
+        let publish_to = (staging.is_some() && rad.keep).then_some(rad.path.as_path());
+        let produced = source
+            .produce(inf, &rad_path, publish_to)
+            .context(source.produce_failed())?;
+        if publish_to.is_some() {
+            rad_path = rad.path.clone();
+        }
         // A reads run under `--skipQuant` ends here: its mapping pass has
         // written the run's metadata, and the RAD is the deliverable rather
         // than an intermediate. (For alignment input the same flag goes
@@ -441,24 +473,13 @@ pub(crate) fn run(
 
     // ---- phase 2: quantify the RAD -----------------------------------------
     // (fixed baked FLD + library format ⇒ order-independent eq-classes + EM)
-    let quantified = (|| {
-        if let Some(seqs) = source.index_ref_seqs(inf)? {
-            run.ref_seqs = Some(seqs);
-        }
-        if rad.produced_here {
-            run.prior_seconds = run_start.elapsed().as_secs_f64();
-        }
-        quantify_rad(inf, &run, rad_path).context(source.quantify_failed())
-    })();
-    let res = match quantified {
-        Ok(r) => r,
-        Err(e) => {
-            if !rad.keep {
-                cleanup_intermediate_rad(rad_path);
-            }
-            return Err(e);
-        }
-    };
+    if let Some(seqs) = source.index_ref_seqs(inf)? {
+        run.ref_seqs = Some(seqs);
+    }
+    if rad.produced_here {
+        run.prior_seconds = run_start.elapsed().as_secs_f64();
+    }
+    let res = quantify_rad(inf, &run, &rad_path).context(source.quantify_failed())?;
     info!(
         "{} fragments from {label}, {} quantified ({:.2}%); {} equivalence classes",
         res.num_processed,
@@ -485,13 +506,15 @@ pub(crate) fn run(
     } else {
         Ok(())
     };
-    // Remove the intermediate unless kept (an explicit --writeRad path, or the
-    // deliverable of a --skipQuant run, always is).
-    if rad.produced_here {
-        if rad.keep {
-            info!("kept {label} at {}", rad_path.display());
-        } else if let Err(e) = std::fs::remove_file(rad_path) {
-            warn!("could not remove {label} {}: {e}", rad_path.display());
+    if rad.produced_here && rad.keep {
+        info!("kept {label} at {}", rad_path.display());
+    }
+    if let Some(dir) = staging {
+        if let Err(e) = dir.close() {
+            warn!(
+                "could not clean up staging directory for {}: {e}",
+                rad_path.display()
+            );
         }
     }
     gene_result
@@ -517,28 +540,6 @@ fn intermediate_rad_path(
             Ok(d.join(format!("{stem}-{}-{nanos:x}.rad", std::process::id())))
         }
         None => Ok(out_dir.join(format!("{stem}.rad"))),
-    }
-}
-
-/// Best-effort removal of a salmon-owned intermediate RAD after a failed phase:
-/// the finalized file if it exists, and any `.partial-*` sibling a failed
-/// mapping pass left behind. The failure that fills a disk is precisely the one
-/// where the user needs the space back (#1140); an explicit `--writeRad` path
-/// is user-owned evidence and is never cleaned here.
-fn cleanup_intermediate_rad(path: &Path) {
-    let _ = std::fs::remove_file(path);
-    if let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
-        let prefix = format!("{name}.partial-");
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
-                if e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n.starts_with(&prefix))
-                {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
     }
 }
 
@@ -627,26 +628,5 @@ mod tests {
                 .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_hexdigit())),
             "pid and start time in the name, got {name}"
         );
-    }
-
-    /// After a failed pass, cleanup removes the finalized intermediate and any
-    /// `.partial-*` sibling, and touches nothing else in the directory.
-    #[test]
-    fn cleanup_intermediate_rad_removes_file_and_partials() {
-        let tmp = tempfile::tempdir().unwrap();
-        let rad = tmp.path().join("intermediate_mappings.rad");
-        let partial = tmp.path().join("intermediate_mappings.rad.partial-12345");
-        let bystander = tmp.path().join("quant.sf");
-        std::fs::write(&rad, b"x").unwrap();
-        std::fs::write(&partial, b"x").unwrap();
-        std::fs::write(&bystander, b"x").unwrap();
-
-        cleanup_intermediate_rad(&rad);
-        assert!(!rad.exists());
-        assert!(!partial.exists());
-        assert!(bystander.exists());
-
-        // Idempotent on an already-clean directory.
-        cleanup_intermediate_rad(&rad);
     }
 }
