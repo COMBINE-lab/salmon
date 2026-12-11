@@ -125,6 +125,7 @@ aggregates (no per-fragment cost) and are emitted for every mode — reads,
 | `num_em_iterations` | int | EM/VBEM iterations actually run; when components stop separately (see `em_components`), the most any component ran |
 | `em_converged` | bool | whether the relative-difference criterion was met before the iteration cap — over all transcripts at once under the `global` stopping rule, by every connected component under `projected` |
 | `em_components` | object | how the optimizer's connected components ended (below); omitted with `--emAccel` |
+| `posterior_sampler` | object | the engine that drew the Gibbs samples, its settings and (for NUTS) diagnostics (below); omitted when no Gibbs samples were drawn |
 | `detected_library_type` | string \| null | library format observed by the auto-detector (reads / `--rad`); `null` if not observed (e.g. `-a` transcriptomic BAM) |
 | `seq_bias_context_length` | int | sequence-bias model context length, in nucleotides; omitted when `--seqBias` was not requested |
 | `gc_bias_bins` | int | total GC-bias bins, i.e. `--numGCBins` × `--conditionalGCBins`; omitted when `--gcBias` was not requested |
@@ -161,6 +162,32 @@ near-identical transcripts still trading a little mass between its members;
 warning) means the criterion itself was never met there. `stopped_at_min_iter`
 marks a small run whose estimates were drifting too slowly for the per-iteration
 test to notice: they stopped where the minimum put them, not where they converge.
+
+##### `posterior_sampler` — Gibbs-sample engine
+
+Written with `--numGibbsSamples`. `samp_type` stays `"gibbs"` for both engines:
+the samples are draws from the same posterior, and that is what tximport and
+fishpond read.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `engine` | string | `gibbs` or `nuts` (`--posteriorSampler`) |
+| `num_samples` | int | samples drawn |
+| `thinning_factor` | int | Gibbs rounds or NUTS sweeps between recorded samples |
+| `min_transcript_prior` | float | the smallest per-transcript prior the configuration gives (NUTS requires at least 0.5) |
+| `nuts` | object | NUTS only: what the sampler did over the recorded sweeps (below) |
+
+`nuts` holds `warmup_sweeps` (step-size adaptation sweeps before the first
+sample) and `max_tree_depth` (the tree-depth cap: at most 2^depth leapfrog steps
+per transition), then counts over the recorded sweeps: `components` (connected
+components sampled), `direct_components` (single-transcript components, drawn
+from their Gamma posterior), `blocks`, `nuts_blocks`, `gibbs_blocks` (blocks
+updated by their exact data-augmentation conditional), `diag_metric_blocks`
+(NUTS blocks whose Laplace precision was not numerically positive definite and
+which used a diagonal metric), `transitions`, `divergences`,
+`max_tree_depth_hits`, `mean_tree_depth` and `leapfrog_steps`. Divergences and
+depth-cap hits never stop a run; more than 1% divergent transitions is also
+logged as a warning.
 
 ##### `diagnostics` — machine-readable run warnings
 
@@ -258,7 +285,8 @@ salmon's `GZipWriter::writeBootstrap<double>`.
   `num_valid_targets` values in `quant.sf` row order (decoys excluded, shorts
   included). Total length = `n_replicates × num_valid_targets × 8` bytes.
   `samp_type` in `meta_info.json` records whether the replicates are `bootstrap`
-  or `gibbs`. Available in both mapping-based and **alignment-based** (`-a`)
+  or `gibbs` (for either `--posteriorSampler` engine; `posterior_sampler.engine`
+  says which). Available in both mapping-based and **alignment-based** (`-a`)
   quantification.
 
 ### `cmd_info.json` / `lib_format_counts.json` (JSON)

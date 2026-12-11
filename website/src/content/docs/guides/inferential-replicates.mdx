@@ -21,7 +21,8 @@ salmon quant -i salmon_index -l A \
 ## Gibbs replicates
 
 Gibbs sampling draws posterior samples from the abundance model. It is mutually
-exclusive with bootstrapping.
+exclusive with bootstrapping. `--posteriorSampler nuts` draws the same samples
+with a different engine; see [below](#posterior-sampler-engine).
 
 ```sh
 salmon quant -i salmon_index -l A \
@@ -92,6 +93,78 @@ the uncertainty sits, not in overall coverage. The replicates also take about
 twice as long as before. To reproduce replicates from
 salmon 2.12 or earlier, pass the hidden flag `--legacyBootstraps`.
 
+## Posterior sampler engine
+
+`--posteriorSampler` chooses how the `--numGibbsSamples` samples are drawn.
+Both engines sample the same posterior and write the same files; they differ in
+how well they explore it and in what that costs.
+
+```sh
+salmon quant -i salmon_index -l A \
+  -1 r1.fq.gz -2 r2.fq.gz -p 16 \
+  --numGibbsSamples 30 --posteriorSampler nuts \
+  -o out
+```
+
+- **`gibbs`** (default) alternates between reassigning each equivalence class's
+  fragments and redrawing every transcript's abundance. Where isoforms share
+  most of their fragments, the two steps pin each other down, and the chain
+  creeps along the direction the data leave open. On human samples, highly
+  expressed families of near-identical isoforms (*ACTG1*, *IGHG1*, the *RPS*
+  genes, *HLA-DRB1*) need 5,000–16,000 Gibbs sweeps per effectively independent
+  draw, far beyond what a thinning factor of 16 covers: 5–9% of expressed
+  transcripts come out with too little spread.
+- **`nuts`** samples with Hamiltonian Monte Carlo, the No-U-Turn sampler. Each
+  connected component of transcripts is split into blocks of strongly coupled
+  isoforms; each block moves along a whole trajectory per update, steered by
+  the curvature of its posterior, so it crosses a family's shared direction in
+  one step instead of thousands. Weakly coupled transcripts keep an exact Gibbs
+  update. Every sweep is kept (`--thinningFactor` defaults to 1), and the
+  samples are identical at any thread count.
+
+**When to use it.** When the spread of highly expressed, ambiguous isoforms
+matters, or when you want many samples: NUTS gives correctly mixed samples
+there, at a fraction of the Gibbs cost. In checks against exact numerical
+integration and against Gibbs chains hundreds of times longer than the default,
+its posterior means and variances agreed within Monte Carlo error; it reached
+an effectively independent draw 13–200 times more cheaply than Gibbs on the
+hard families. Wall-clock time for 30 samples, from a RAD:
+
+| Sample | Threads | Gibbs (thinning 16) | NUTS (thinning 1) |
+| --- | --- | --- | --- |
+| 10M-fragment simulation | 1 | 114 s | 22 s |
+| 10M-fragment simulation | 16 | 12.4 s | 2.0 s |
+| GEUVADIS ERR188044 (32M fragments) | 1 | 208 s | 47 s |
+| GEUVADIS ERR188044 (32M fragments) | 16 | 24.0 s | 9.2 s |
+
+Times are the sampling step alone; the point estimate before it is the same
+for both. NUTS used about 0.6 GB more peak memory than Gibbs on GEUVADIS (3.1
+GB against 2.5 GB at 16 threads).
+
+What it does not change: in simulated two-group experiments, swish and edgeR
+results from NUTS samples matched those from Gibbs samples under the same prior
+on a common set of tested transcripts. The gain is a faithful posterior and the
+speed, not extra power in differential expression.
+
+**The prior requirement.** NUTS needs every transcript's prior to be at least
+0.5 pseudo-fragments. Under a sparser prior, a transcript without unique
+fragments has most of its posterior mass piled against zero, a shape Hamiltonian
+Monte Carlo cannot integrate faithfully; in tests its estimates went wrong at a
+prior of 0.1 and were marginal at 0.25. salmon's default prior for Gibbs
+samples is `max(1, --vbPrior)` per transcript, which always qualifies. Two
+settings do not, and salmon refuses them before doing any work, with a message
+explaining why:
+
+- plain EM (`--useEM`, or `--meta`, which implies it), whose Gibbs prior is
+  0.001 per transcript;
+- `--perNucleotidePrior`, whose prior is `--vbPrior` × max(1, effective length)
+  and so only `--vbPrior` for the shortest transcripts (1e-5 by default).
+
+Use the default `--posteriorSampler gibbs` with those settings, or drop the
+flag that lowers the prior. `meta_info.json` records the engine and, for NUTS,
+how its updates went (`posterior_sampler`; see the
+[output format](../../reference/output-formats/#posterior_sampler--gibbs-sample-engine)).
+
 ## What replicates do not measure
 
 Both methods work from a single library's mapping results. Bootstrapping resamples
@@ -142,7 +215,7 @@ Replicates are written to `aux_info/bootstrap/`:
   (`n_replicates × num_transcripts`, contiguous).
 
 `aux_info/meta_info.json` records `num_bootstraps` and `samp_type`
-(`"bootstrap"` or `"gibbs"`). This is the **same format C++ salmon used**, so it
+(`"bootstrap"` or `"gibbs"`, for either posterior sampler engine). This is the **same format C++ salmon used**, so it
 loads directly in the standard R tools. See the [output format
 specification](../../reference/output-formats/#aux_infobootstrap--inferential-replicates-gzip-numbootstrap--numgibbssamples)
 for the exact byte layout.

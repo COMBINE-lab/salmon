@@ -57,6 +57,7 @@ misbehaves.
 | `--meta` | ✅ | Metagenomic preset: plain EM, no range-factorized eq-classes, uniform init (the Rust EM already inits uniformly). Overrides `--useEM`/`--rangeFactorizationBins`. |
 | `--useVBOpt` | 🔁 | VBEM is already the default. |
 | `--numBootstraps`, `--numGibbsSamples`, `--thinningFactor` | ✅ | |
+| `--posteriorSampler <gibbs\|nuts>` | ✅ | Rust-port feature; not in C++ salmon. Selects the engine for `--numGibbsSamples`: `gibbs` (default) or a blocked No-U-Turn sampler drawing the same posterior. `nuts` needs a per-transcript prior ≥ 0.5 and is refused (with an explanation) under `--useEM`, `--meta` or `--perNucleotidePrior` with `--vbPrior` < 0.5; given without `--numGibbsSamples` it warns. `--thinningFactor` defaults to 1 under `nuts`. |
 | `--vbPrior`, `--perTranscriptPrior`, `--perNucleotidePrior` | ✅ | |
 | `--rangeFactorizationBins`, `--incompatPrior`, `--sigDigits` | ✅ | |
 | `--dumpEq`, `--dumpEqWeights`, `--writeUnmappedNames` | ✅ | The eq dumps come from the pass that builds the classes, so they work in every RAD-based mode (the default reads and `-a` paths, and `--rad`). `--writeUnmappedNames` writes salmon's status codes (`u`, `d`, `m1`/`m2`/`m12`; salmon 2.12 and earlier wrote every line as `u` and left orphans out, #1392) and is reads-mode only: it warns and is ignored under `-a`/`--rad`, where salmon never sees the unmapped reads. |
