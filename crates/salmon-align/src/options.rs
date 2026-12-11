@@ -197,6 +197,9 @@ pub struct InferenceOptions {
     /// one was given; `None` derives it from the optimizer
     /// ([`salmon_infer::GibbsOptions::for_em`])
     pub gibbs_prior: Option<f64>,
+    /// seed mixed into the bootstrap / posterior-sample RNGs (`--seed`; 0 =
+    /// salmon's fixed seeds)
+    pub seed: u64,
     /// `--dumpEq`: write `aux_info/eq_classes.txt.gz`, the equivalence classes
     /// the EM consumed, collapsed by transcript set. The classes are built by
     /// the quantification pass; a pass that only produces a RAD has none.
@@ -249,6 +252,7 @@ impl InferenceOptions {
             thinning_factor: None,
             posterior_sampler: salmon_infer::PosteriorSampler::Gibbs,
             gibbs_prior: None,
+            seed: 0,
             dump_eq: false,
             dump_eq_weights: false,
             sig_digits: 3,

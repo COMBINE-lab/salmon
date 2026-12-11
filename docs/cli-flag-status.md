@@ -58,6 +58,7 @@ misbehaves.
 | `--useVBOpt` | 🔁 | VBEM is already the default. |
 | `--numBootstraps`, `--numGibbsSamples`, `--thinningFactor` | ✅ | |
 | `--posteriorSampler <gibbs\|nuts>` | ✅ | Rust-port feature; not in C++ salmon. Selects the engine for `--numGibbsSamples`: `gibbs` (default) or a blocked No-U-Turn sampler drawing the same posterior. `nuts` needs a per-transcript prior ≥ 0.5 and is refused (with an explanation) under `--useEM`, `--meta` or `--perNucleotidePrior` with `--vbPrior` < 0.5, unless `--gibbsPrior` ≥ 0.5; given without `--numGibbsSamples` it warns. `--thinningFactor` defaults to 1 under `nuts`. |
+| `--seed <N>` | ✅ | Rust-port feature; not in C++ salmon. Seed mixed into the bootstrap / posterior-sample RNGs; `0` (default) = the fixed seeds earlier releases used, so output is unchanged without it. Thread-count independent. Warns without replicates. |
 | `--gibbsPrior <F>` | ✅ | Rust-port feature; not in C++ salmon. Flat per-transcript prior for the `--numGibbsSamples` samples (either engine), replacing the optimizer-derived default (`max(1, --vbPrior)` VBEM, `--vbPrior`/nt with `--perNucleotidePrior`, 0.001 plain EM). Samples only; `quant.sf` unchanged. Held to the `nuts` floor of 0.5; given without `--numGibbsSamples` it warns. |
 | `--vbPrior`, `--perTranscriptPrior`, `--perNucleotidePrior` | ✅ | |
 | `--rangeFactorizationBins`, `--incompatPrior`, `--sigDigits` | ✅ | |

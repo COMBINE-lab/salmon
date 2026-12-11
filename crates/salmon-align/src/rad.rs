@@ -1904,6 +1904,14 @@ where
 // Entry point
 // ---------------------------------------------------------------------------
 
+/// The RNG seed for one kind of inference replicate: its fixed `base` with the
+/// user's `--seed` mixed in. Seed 0 gives `base` itself, so runs without
+/// `--seed` draw exactly what salmon always has; distinct seeds give distinct,
+/// well-separated bases.
+fn replicate_seed(base: u64, seed: u64) -> u64 {
+    base.wrapping_add(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
 /// Quantify from a RAD file.
 ///
 /// Phase 2 of every default path, not just `salmon quant --rad` — see the module
@@ -2601,7 +2609,7 @@ pub fn quantify_rad(
             &opts.em,
             salmon_infer::EffLens::new(&eff_lengths),
             opts.num_bootstraps,
-            0x5A13_0000,
+            replicate_seed(0x5A13_0000, opts.seed),
         )
     } else if opts.num_gibbs_samples > 0 {
         let gopts = opts.gibbs_options();
@@ -2611,8 +2619,13 @@ pub fn quantify_rad(
         if let Err(e) = gopts.check_sampler_prior() {
             anyhow::bail!("{e}");
         }
-        let (samples, report) =
-            salmon_infer::posterior_sample(&packed, &eff_lengths, &counts, &gopts, 0x6217_0000);
+        let (samples, report) = salmon_infer::posterior_sample(
+            &packed,
+            &eff_lengths,
+            &counts,
+            &gopts,
+            replicate_seed(0x6217_0000, opts.seed),
+        );
         log_sampler_report(&report);
         posterior_report = Some(report);
         samples
@@ -2697,6 +2710,23 @@ pub fn quantify_rad(
     crate::output::write_quant_outputs(opts, run, &result)?;
     timer.mark("output");
     Ok(result)
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::replicate_seed;
+
+    /// `--seed 0` (the default) must reproduce salmon's fixed replicate seeds,
+    /// and different seeds must give different bases for each replicate kind.
+    #[test]
+    fn seed_zero_is_the_fixed_seed_and_seeds_differ() {
+        for base in [0x5A13_0000u64, 0x6217_0000] {
+            assert_eq!(replicate_seed(base, 0), base);
+            let s: std::collections::HashSet<u64> =
+                (0..1000).map(|k| replicate_seed(base, k)).collect();
+            assert_eq!(s.len(), 1000);
+        }
+    }
 }
 
 #[cfg(test)]

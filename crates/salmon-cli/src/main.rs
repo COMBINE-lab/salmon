@@ -812,6 +812,13 @@ struct QuantArgs {
     /// sets to zero stay there. nuts needs 0.5 or more.
     #[arg(long = "gibbsPrior", value_name = "F", value_parser = parse_positive_f64)]
     gibbs_prior: Option<f64>,
+    /// Seed for the inference replicates (--numBootstraps, --numGibbsSamples).
+    /// The replicates are reproducible for a given seed at any thread count;
+    /// a different seed gives an independent set. [default: 0, salmon's fixed
+    /// seeds]
+    // Option-typed so passing it without replicates can be reported.
+    #[arg(long = "seed", value_name = "N")]
+    seed: Option<u64>,
     /// (Long reads) Oxford Nanopore model — not supported; use oarfish instead.
     #[arg(long = "ont")]
     ont: bool,
@@ -1487,6 +1494,7 @@ fn inference_options(args: &QuantArgs) -> InferenceOptions {
         .posterior_sampler
         .map_or(PosteriorSampler::Gibbs, Into::into);
     inf.gibbs_prior = args.gibbs_prior;
+    inf.seed = args.seed.unwrap_or(0);
     inf.dump_eq = args.dump_eq;
     inf.dump_eq_weights = args.dump_eq_weights;
     inf.sig_digits = args.sig_digits;
@@ -1768,9 +1776,17 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     rad_source::run(source, &inf, &args.output, &placement, gene_map.as_ref())
 }
 
-/// Name the posterior-sampler flags that have nothing to act on, whatever the
-/// input mode.
+/// Name the replicate and posterior-sampler flags that have nothing to act on,
+/// whatever the input mode.
 fn warn_inert_sampler_flags(args: &QuantArgs) {
+    if args.seed.is_some() && args.num_gibbs_samples == 0 && args.num_bootstraps == 0 {
+        warn_inert_in_mode(
+            "a run without inference replicates",
+            Some(("seeds", "seed")),
+            "the bootstrap or Gibbs replicates, which need --numBootstraps or --numGibbsSamples",
+            &[("--seed", true)],
+        );
+    }
     if args.gibbs_prior.is_some() && args.num_gibbs_samples == 0 {
         warn_inert_in_mode(
             "a run without Gibbs sampling",
@@ -3337,10 +3353,20 @@ mod tests {
         assert_eq!(q.gibbs_options().thinning, 1);
         assert_eq!(q.gibbs_options().sampler, PosteriorSampler::Nuts);
         assert_eq!(q.gibbs_prior, None);
+        assert_eq!(q.seed, 0);
         assert!(!q.em.use_vbem);
         assert_eq!(q.range_factorization_bins, 0);
-        let args = quant_args(&["--numGibbsSamples", "23", "--gibbsPrior", "0.75"]).unwrap();
+        let args = quant_args(&[
+            "--numGibbsSamples",
+            "23",
+            "--gibbsPrior",
+            "0.75",
+            "--seed",
+            "42",
+        ])
+        .unwrap();
         let q = inference_options(&args);
+        assert_eq!(q.seed, 42);
         assert_eq!(q.gibbs_prior, Some(0.75));
         assert_eq!(q.gibbs_options().prior, 0.75);
         assert!(q.gibbs_options().per_transcript_prior);
@@ -3399,6 +3425,7 @@ mod tests {
         assert_eq!(q.thinning(), 16);
         assert_eq!(q.posterior_sampler, d.posterior_sampler);
         assert_eq!(q.gibbs_prior, d.gibbs_prior);
+        assert_eq!(q.seed, d.seed);
         assert_eq!(
             (q.dump_eq, q.dump_eq_weights),
             (d.dump_eq, d.dump_eq_weights)
