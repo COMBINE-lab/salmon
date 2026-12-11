@@ -1462,3 +1462,64 @@ fn output_collisions_are_detected_before_creating_missing_parents() {
     }
     assert!(!root.join("new").exists());
 }
+
+/// An input inside a subdirectory salmon owns would be replaced by that run's
+/// own output after it was read (`aux_info/fld.gz`, the log, …): rejected up
+/// front, directly and through a symlinked directory, with the file intact.
+/// A file at the top of the output directory is still a valid input.
+#[test]
+fn inputs_inside_owned_output_subdirectories_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    for file in [
+        "aux_info/fld.gz",
+        "aux_info/bootstrap/bootstraps.gz",
+        "logs/salmon_quant.log",
+        "libParams/flenDist.txt",
+    ] {
+        let input = out.join(file);
+        std::fs::create_dir_all(input.parent().unwrap()).unwrap();
+        std::fs::write(&input, b"preserve").unwrap();
+        let mut spellings = vec![input.clone()];
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("alias");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&out, &link).unwrap();
+            spellings.push(link.join(file));
+        }
+        for rad in spellings {
+            let o = run(&[
+                os("quant"),
+                os("--rad"),
+                rad.as_os_str(),
+                os("-o"),
+                out.as_os_str(),
+            ]);
+            assert!(!o.status.success());
+            assert!(
+                String::from_utf8_lossy(&o.stderr).contains("fills with its own output files"),
+                "{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            assert_eq!(std::fs::read(&input).unwrap(), b"preserve");
+        }
+    }
+    // Not a collision: the same check lets a top-level file through (the run
+    // then fails on its content, which is not a RAD).
+    let top = out.join("kept.rad");
+    std::fs::write(&top, b"not a rad").unwrap();
+    let o = run(&[
+        os("quant"),
+        os("--rad"),
+        top.as_os_str(),
+        os("-o"),
+        out.as_os_str(),
+    ]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !err.contains("conflicts with") && !err.contains("fills with its own"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&top).unwrap(), b"not a rad");
+}

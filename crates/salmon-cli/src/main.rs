@@ -1700,8 +1700,12 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     rad_source::run(source, &inf, &args.output, &placement, gene_map.as_ref())
 }
 
-/// Protect the two tables removed by rerun cleanup and the JSON records
-/// published by the shared writer. Assume a single writer and stable paths.
+/// Protect the two tables removed by rerun cleanup, the JSON records
+/// published by the shared writer, and everything under the output
+/// subdirectories salmon owns (`aux_info`, `logs`, `libParams`). Assume a
+/// single writer and stable paths. Other names at the top of the output
+/// directory are the user's: a RAD kept there by an earlier run is a valid
+/// input.
 fn check_table_paths(args: &QuantArgs) -> Result<()> {
     fn entry(p: &std::path::Path) -> std::io::Result<PathBuf> {
         use std::path::Component;
@@ -1771,6 +1775,19 @@ fn check_table_paths(args: &QuantArgs) -> Result<()> {
         .chain(&args.write_rad)
         .chain(&args.write_mappings)
         .chain(&args.write_bam);
+    // The directories salmon fills with its own files. Nothing the user names
+    // may live in them: the writer replaces what it finds there (the FLD, the
+    // replicates, the log) after the inputs have been read, and no list of
+    // individual names would stay complete.
+    let owned_dirs = ["aux_info", "logs", "libParams"].map(|d| args.output.join(d));
+    let owned: Vec<_> = owned_dirs
+        .iter()
+        .map(|dir| {
+            let name = entry(dir)?;
+            let resolved = name.canonicalize().ok();
+            Ok::<_, std::io::Error>((name, resolved))
+        })
+        .collect::<std::io::Result<_>>()?;
     for path in paths {
         let name = entry(path)?;
         let real = name.canonicalize().ok();
@@ -1788,6 +1805,18 @@ fn check_table_paths(args: &QuantArgs) -> Result<()> {
                     "record"
                 },
                 table.display()
+            );
+        }
+        for (dir, (other, resolved)) in owned_dirs.iter().zip(&owned) {
+            let inside = |p: &PathBuf| {
+                p.starts_with(other) || resolved.as_ref().is_some_and(|r| p.starts_with(r))
+            };
+            anyhow::ensure!(
+                !inside(&name) && !real.as_ref().is_some_and(inside),
+                "{} is inside {}, which salmon fills with its own output files. Choose a \
+                 different path or output directory.",
+                path.display(),
+                dir.display()
             );
         }
     }
