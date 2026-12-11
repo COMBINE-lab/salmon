@@ -374,6 +374,71 @@ fn nuts_runs_in_reads_mode() {
     assert_eq!(m["posterior_sampler"]["thinning_factor"], 1);
     assert_eq!(m["num_bootstraps"], 5);
     assert_eq!(replicate_values(&out).len(), 5 * 2);
+
+    // A mapping-only run draws nothing, so its metadata (written by the
+    // mapping pass's own producer) records neither a seed nor an engine.
+    let skipped = dir.path().join("skipped");
+    let o = quant(&[
+        os("-i"),
+        index.as_os_str(),
+        os("-l"),
+        os("A"),
+        os("-1"),
+        p1.as_os_str(),
+        os("-2"),
+        p2.as_os_str(),
+        os("-p"),
+        os("2"),
+        os("--numGibbsSamples"),
+        os("5"),
+        os("--posteriorSampler"),
+        os("nuts"),
+        os("--seed"),
+        os("9"),
+        os("--skipQuant"),
+        os("-o"),
+        skipped.as_os_str(),
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_no_replicate_metadata(&skipped);
+}
+
+fn assert_no_replicate_metadata(out: &Path) {
+    let m = meta(out);
+    assert_eq!(m["num_bootstraps"], 0);
+    assert!(m.get("replicate_seed").is_none(), "{m}");
+    assert!(m.get("posterior_sampler").is_none(), "{m}");
+    assert!(!out.join("aux_info").join("bootstrap").exists());
+}
+
+/// `--skipQuant` on alignment input goes through the quantification pass's
+/// writer without drawing anything: no replicate metadata there either, with
+/// either kind of replicate requested. A run with no replicates requested
+/// omits the keys too.
+#[test]
+fn runs_without_replicates_omit_replicate_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let sam = contested_sam(dir.path());
+    let cases: [(&str, &[&str]); 3] = [
+        (
+            "skip_gibbs",
+            &["--skipQuant", "--numGibbsSamples", "3", "--seed", "9"],
+        ),
+        (
+            "skip_boot",
+            &["--skipQuant", "--numBootstraps", "3", "--seed", "9"],
+        ),
+        ("plain", &[]),
+    ];
+    for (tag, flags) in cases {
+        let out = dir.path().join(tag);
+        let mut v = vec![os("-a"), sam.as_os_str(), os("-p"), os("1"), os("-o")];
+        v.push(out.as_os_str());
+        v.extend(flags.iter().map(|f| os(f)));
+        let o = quant(&v);
+        assert!(o.status.success(), "{}", stderr(&o));
+        assert_no_replicate_metadata(&out);
+    }
 }
 
 /// An explicit `--gibbsPrior` no engine can represent is refused with the
