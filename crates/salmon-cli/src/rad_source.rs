@@ -468,8 +468,9 @@ pub(crate) fn run(
     );
     // `--skipQuant` estimates no abundances; aggregating the zero rows to gene
     // level would announce success over an empty result (#1140).
-    if inf.skip_quant && gene_map.is_some() {
+    let gene_result = if inf.skip_quant && gene_map.is_some() {
         info!("--skipQuant: gene-level aggregation (-g) skipped — no abundances were estimated");
+        Ok(())
     } else if let Some(gm) = gene_map {
         write_gene_level(
             out_dir,
@@ -480,8 +481,10 @@ pub(crate) fn run(
             &res.eff_lengths,
             &res.tpm,
             &res.counts,
-        )?;
-    }
+        )
+    } else {
+        Ok(())
+    };
     // Remove the intermediate unless kept (an explicit --writeRad path, or the
     // deliverable of a --skipQuant run, always is).
     if rad.produced_here {
@@ -491,7 +494,7 @@ pub(crate) fn run(
             warn!("could not remove {label} {}: {e}", rad_path.display());
         }
     }
-    Ok(())
+    gene_result
 }
 
 /// Where a two-phase run's salmon-owned intermediate RAD lives: in
