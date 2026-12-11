@@ -328,7 +328,7 @@ impl LogSummary<'_> {
             ),
             LogKind::Reads => (
                 "salmon (rust port, reads mode)",
-                "mapping",
+                if self.sketch { "pseudo" } else { "mapping" },
                 "mapped fragments:",
                 "mapping rate",
             ),
@@ -910,7 +910,7 @@ pub(crate) fn write_quant_outputs(
             },
             start_time: &res.start_time,
             library_type: &opts.lib_type,
-            sketch: false,
+            sketch: matches!(&run.input, RunInput::Reads(inv) if inv.sketch),
             num_processed: res.num_processed,
             num_mapped: res.num_mapped,
             num_eq_classes: res.num_eq_classes,
