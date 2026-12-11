@@ -786,10 +786,11 @@ struct QuantArgs {
         conflicts_with = "num_bootstraps"
     )]
     num_gibbs_samples: u32,
-    /// Gibbs thinning factor.
-    /// Option-typed (default 16 at use) so passing it without Gibbs sampling
-    /// can be reported rather than silently doing nothing — the sibling
-    /// `--bamCompressThreads` without `--writeBam` already hard-errors.
+    /// Gibbs thinning factor: rounds (gibbs) or sweeps (nuts) between recorded
+    /// samples [default: 16 for --posteriorSampler gibbs, 1 for nuts].
+    // Option-typed (default resolved at use) so passing it without Gibbs sampling
+    // can be reported rather than silently doing nothing — the sibling
+    // `--bamCompressThreads` without `--writeBam` already hard-errors.
     #[arg(long = "thinningFactor", value_parser = clap::value_parser!(u32).range(1..))]
     thinning_factor: Option<u32>,
     /// Engine that draws the --numGibbsSamples posterior samples: `gibbs`
@@ -798,8 +799,7 @@ struct QuantArgs {
     /// near-identical isoforms). NUTS needs a per-transcript prior of at least
     /// 0.5, so it cannot be combined with --useEM, --meta or a small
     /// --perNucleotidePrior. Default --thinningFactor: 16 for gibbs, 1 for nuts.
-    ///
-    /// Option-typed so passing it without --numGibbsSamples can be reported.
+    // Option-typed so passing it without --numGibbsSamples can be reported.
     #[arg(long = "posteriorSampler", value_enum)]
     posterior_sampler: Option<PosteriorSamplerArg>,
     /// (Long reads) Oxford Nanopore model — not supported; use oarfish instead.
