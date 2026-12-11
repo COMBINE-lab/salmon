@@ -46,9 +46,7 @@ use serde::Serialize;
 
 use salmon_core::LibraryFormat;
 
-use crate::{
-    AlignQuantResult, FragmentSource, InferenceOptions, QuantRun, RunInput, SourceProgram,
-};
+use crate::{AlignQuantResult, InferenceOptions, QuantRun, RunInput, SourceProgram};
 
 /// This build's version, read from Cargo.toml at compile time and recorded in
 /// every output file for provenance.
@@ -639,16 +637,12 @@ pub(crate) fn write_quant_outputs(
     // Alignment mode never had index hashes — that is by design, not a gap — and
     // it counts its own fragments, so nothing there is missing for want of an
     // upstream.
-    let mut incomplete_meta_info_fields = match res.source {
-        FragmentSource::Rad => res.provenance.missing_meta_info_fields(),
-        FragmentSource::Bam => Vec::new(),
-    };
+    let mut incomplete_meta_info_fields = res.provenance.missing_meta_info_fields();
     // What the aligner recorded about itself, carried through a BAM-derived RAD.
     // A BAM with no `@PG` chain is itself worth recording: the gap is upstream,
     // and saying so is more useful than an empty field the reader must interpret.
     let alignment_provenance = crate::parse_source_programs(&res.source_programs);
-    let from_alignments = res.source == FragmentSource::Bam
-        || res.provenance.mapping_type == Some(salmon_rad::MappingType::Alignment);
+    let from_alignments = res.provenance.mapping_type == Some(salmon_rad::MappingType::Alignment);
     if from_alignments {
         // `@PG` is optional in SAM and plenty of tools omit it, so its absence is
         // an ordinary outcome — but it is still the record of how the alignments
@@ -857,10 +851,7 @@ pub(crate) fn write_quant_outputs(
         em_converged: res.em_converged,
         em_components: res.em_components.as_ref().map(|c| c.to_meta()),
         detected_library_type: res.detected_library_type.clone(),
-        inference_path: match res.source {
-            FragmentSource::Rad => "deterministic",
-            FragmentSource::Bam => "online",
-        },
+        inference_path: "deterministic",
         total_time_seconds: res.total_seconds,
         peak_rss_kb: res.peak_rss_kb,
         // The run's own diagnostics, the library-format warnings, and any

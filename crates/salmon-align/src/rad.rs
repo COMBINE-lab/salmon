@@ -2624,7 +2624,6 @@ pub fn quantify_rad(
         num_incompatible_fragments: num_frags_incompat,
         lib_format_counts,
         source_programs: provenance.source_programs.clone(),
-        source: crate::FragmentSource::Rad,
         provenance,
         inference_truncated_mass,
         num_eq_classes,

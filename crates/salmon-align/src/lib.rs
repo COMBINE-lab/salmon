@@ -66,15 +66,6 @@ use error_model::AlnOp;
 use salmon_core::{LibraryFormat, MateStatus, ReadOrientation, ReadStrandedness, ReadType};
 use salmon_model::FragmentLengthDistribution;
 
-/// What a quantification run read its fragments from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FragmentSource {
-    /// an alignment file given with `-a`
-    Bam,
-    /// a RAD file given with `--rad`, or written as a `--deterministic` intermediate
-    Rad,
-}
-
 /// Quantification results.
 #[derive(Debug, Clone)]
 pub struct AlignQuantResult {
@@ -116,10 +107,6 @@ pub struct AlignQuantResult {
     /// verbatim `@PG` lines describing how the fragments were produced: read
     /// from a BAM's header directly, or carried through a BAM-derived RAD
     pub source_programs: Vec<String>,
-    /// what this run actually read, which decides which metadata is even
-    /// applicable — an index hash is missing from a RAD requant but simply does
-    /// not apply to a BAM, and blaming a RAD that was never read would be wrong
-    pub source: FragmentSource,
     /// fragment mass dropped in the final min-alpha redistribution (every member
     /// of an equivalence class truncated); normally 0.
     pub inference_truncated_mass: f64,
