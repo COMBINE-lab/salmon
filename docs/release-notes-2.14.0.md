@@ -3,7 +3,7 @@
 > Draft for the combined 2.14.0 release. Use a fresh output directory for each run.
 
 - **Posterior sampling** gains an opt-in NUTS engine. Gibbs remains the default.
-- **Reruns** use private staging for automatic RAD files and exclusive temporary files for tables and JSON.
+- **Reruns** use separate staging for automatic RAD files and exclusive temporary files for tables and JSON.
 - **Failed runs** can leave partial results. Check the process exit status before consuming any files.
 - **`-a` with single-end alignments now honours `--fldMean`/`--fldSD`**, as reads mode does, and a saved RAD replays to the same result.
 - **`-a --errorModel` without `-t` is an error.** It used to warn and quantify without the error model.
@@ -52,9 +52,9 @@ The CLI stages an automatic RAD under `intermediate_rad.staging-*`. A failed map
 
 Give each requested output a separate path. Before writing, `salmon quant` checks input files and side outputs against its tables, JSON records, a requested `bias_models.txt` and the automatic RAD when it will be kept in the output directory. In reads mode the check includes index components. The CLI checks active side outputs against one another and keeps the destination of `--writeRad` and of `--writeMappings`/`--writeBam` off each other's staging names. A previously kept top-level RAD remains a valid `--rad` input.
 
-Keep named paths out of `aux_info`, `logs` and `libParams`. Even a link through a file in one of those directories can make an input or mapping path depend on an entry the run will replace. Use one writer with stable paths.
+Keep named paths out of `aux_info`, `logs` and `libParams`. Even a link through a file in one of those directories can make an input or mapping path depend on an entry the run will replace. Use one writer with stable paths. Use a fresh output directory. Any symbolic link used for an output subdirectory must already resolve. Use readable inputs and avoid using an output filename as a directory link.
 
-Salmon stages its own quantification files and renames each into place. A symbolic or hard link at a destination is replaced by a regular file without writing through that link. A file that replaces a regular file keeps that file's permissions. A new file, or one that replaces a link, gets the process's creation permissions. For private results, use a private directory and a restrictive umask. To redirect results, point `-o` at the intended directory. `--writeMappings` and `--writeBam` can still stream directly through an existing symbolic link, FIFO or device. Such a stream can be incomplete after a failure. A dangling mapping link is rejected, as is a link to a multiply linked regular file on Unix.
+Salmon stages its own quantification files and renames each into place. A symbolic or hard link at a destination is replaced by a regular file without writing through that link. On Unix, replacements for existing regular logs and auxiliary files use at most the old file’s read and write bits, starting with the temporary file. Salmon removes both abundance tables before a rerun. New tables and staged RAD, SAM and BAM files use the usual creation permissions. For private results, use a private directory and a restrictive umask. To redirect results, point `-o` at the intended directory. `--writeMappings` and `--writeBam` can still stream directly through an existing symbolic link, FIFO or device. Such a stream can be incomplete after a failure. A dangling mapping link is rejected, as is a link to a multiply linked regular file on Unix.
 
 Staging uses exclusive creation and retries occupied names. Examples include `<file>.tmp.<pid>`, `<rad>.partial-<pid>` and `<mapping>.partial`. A failed mapping pass no longer leaves a partially written `unmapped_names.txt` at its final name. An older copy can remain. Remove interrupted runs’ staging files only after verifying ownership and that the writer has stopped.
 

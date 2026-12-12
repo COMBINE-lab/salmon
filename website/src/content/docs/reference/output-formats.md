@@ -54,10 +54,15 @@ before using the results. A run can publish some files and then fail. A
 rerun can also leave older files in the same directory.
 
 `salmon quant` writes each of its own files under a temporary name and
-renames it into place. A file that replaces a regular file keeps that file's
-permissions. A new file, or one that replaces a link, gets the process's
-creation permissions. For private results, use a private directory and a
-restrictive umask. A link at the destination is replaced by a regular
+renames it into place.
+
+On Unix, replacements for existing regular logs and auxiliary files use
+at most the old file’s read and write bits, starting with the temporary
+file. Salmon removes both abundance tables before a rerun. New tables and
+staged RAD, SAM and BAM files use the usual creation permissions. For
+private results, use a private directory and a restrictive umask.
+
+A link at the destination is replaced by a regular
 file without writing through that link. Redirect the directory with `-o` if
 you want results elsewhere. A failed mapping pass can leave a previous
 `unmapped_names.txt` in place.
@@ -76,6 +81,9 @@ Keep inputs and requested outputs separate, including index files in reads
 mode. Keep named paths and their links out of `aux_info`, `logs` and
 `libParams`. Use distinct destinations when combining `--writeRad` with
 `--writeMappings` or `--writeBam`. Avoid staging names.
+Any symbolic link used for an output subdirectory must already resolve.
+Use readable inputs and avoid using an output filename as
+a directory link.
 A RAD kept at the top of the output directory by an earlier run can still
 be passed to `--rad`.
 
