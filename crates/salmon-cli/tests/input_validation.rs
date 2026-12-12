@@ -1814,3 +1814,24 @@ fn rad_output_cannot_take_a_mapping_staging_name() {
         assert!(!tmp.path().join("out").exists());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn reject_a_dangling_output_directory_before_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path();
+    let table = out.join("quant.sf");
+    std::fs::write(&table, "previous").unwrap();
+    std::os::unix::fs::symlink("aux_info", out.join("logs")).unwrap();
+    let result = run(&[
+        os("quant"),
+        os("--rad"),
+        os("absent.rad"),
+        os("-o"),
+        out.as_os_str(),
+    ]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("cannot resolve output directory"));
+    assert!(!out.join("aux_info").exists());
+    assert_eq!(std::fs::read(table).unwrap(), b"previous");
+}

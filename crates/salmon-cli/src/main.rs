@@ -1828,7 +1828,18 @@ fn check_table_paths(args: &QuantArgs, source: &RadSource) -> Result<()> {
         .iter()
         .map(|dir| {
             let name = entry(dir)?;
-            let resolved = name.canonicalize().ok();
+            // A dangling directory link can start resolving when Salmon
+            // creates another output directory. Reject it before cleanup.
+            let resolved = match name.canonicalize() {
+                Ok(path) => Some(path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !name.is_symlink() => None,
+                Err(e) => {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!("cannot resolve output directory {}: {e}", name.display()),
+                    ))
+                }
+            };
             Ok::<_, std::io::Error>((name, resolved))
         })
         .collect::<std::io::Result<_>>()?;
