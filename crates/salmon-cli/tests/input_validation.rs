@@ -1523,3 +1523,84 @@ fn inputs_inside_owned_output_subdirectories_are_rejected() {
     );
     assert_eq!(std::fs::read(&top).unwrap(), b"not a rad");
 }
+
+#[test]
+fn named_inputs_and_outputs_must_survive_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sam = root.join("intermediate_alignments.rad");
+    let bias = root.join("bias_models.txt");
+    let output = root.join("separate");
+    for p in [&sam, &bias] {
+        std::fs::write(p, b"original").unwrap();
+    }
+    for options in [
+        vec![os("-a"), sam.as_os_str(), os("--keepRad")],
+        vec![os("-a"), sam.as_os_str(), os("--skipQuant")],
+        vec![os("-a"), sam.as_os_str(), os("--writeRad"), sam.as_os_str()],
+        vec![os("--rad"), bias.as_os_str(), os("--dumpBiasModels")],
+        vec![
+            os("-i"),
+            os("missing"),
+            os("-r"),
+            sam.as_os_str(),
+            os("--writeMappings"),
+            sam.as_os_str(),
+        ],
+        vec![
+            os("-i"),
+            os("missing"),
+            os("-r"),
+            sam.as_os_str(),
+            os("--writeBam"),
+            output.as_os_str(),
+            os("--writeRad"),
+            output.as_os_str(),
+        ],
+    ] {
+        let mut args = vec![os("quant"), os("-o"), root.as_os_str()];
+        args.extend(options);
+        let o = run(&args);
+        assert!(!o.status.success());
+        let msg = String::from_utf8_lossy(&o.stderr);
+        assert!(msg.contains("conflicts with the output"), "{msg}");
+        for p in [&sam, &bias] {
+            assert_eq!(std::fs::read(p).unwrap(), b"original");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn auxiliary_links_cannot_redirect_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let out = root.join("result");
+    let source = root.join("in.rad");
+    std::fs::write(&source, b"keep").unwrap();
+    std::fs::create_dir_all(out.join("logs")).unwrap();
+    let log = out.join("logs/salmon_quant.log");
+    let indirect = out.join("missing/..");
+    for dest in [Some(source.clone()), Some(out.join("quant.sf")), None] {
+        if let Some(p) = dest {
+            std::os::unix::fs::symlink(p, &log).unwrap();
+        } else {
+            std::fs::hard_link(&source, &log).unwrap();
+        }
+        let result = run(&[
+            os("quant"),
+            os("--rad"),
+            source.as_os_str(),
+            os("-o"),
+            indirect.as_os_str(),
+        ]);
+        let msg = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && msg.contains("refusing to"),
+            "{msg}"
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"keep");
+        assert!(!out.join("aux_info").exists());
+        std::fs::remove_file(&log).unwrap();
+    }
+}

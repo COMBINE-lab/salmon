@@ -1656,7 +1656,6 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
         long_read_redirect();
     }
     check_quant_args(&args)?;
-    check_table_paths(&args)?;
     let nthreads = init_thread_pool(args.threads)?;
     let gene_map = load_gene_map(args.gene_map.clone(), args.ignore_tx_version)?;
     check_removed_online_flags(&args)?;
@@ -1691,6 +1690,7 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     } else {
         (InputMode::Reads, reads_source(&args, nthreads, quiet)?)
     };
+    check_table_paths(&args, &source)?;
     tailor_to_input(&mut inf, mode);
     let placement = RadPlacement {
         write_rad: args.write_rad.clone(), // honour an explicit --writeRad path
@@ -1700,13 +1700,10 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     rad_source::run(source, &inf, &args.output, &placement, gene_map.as_ref())
 }
 
-/// Protect the two tables removed by rerun cleanup, the JSON records
-/// published by the shared writer, and everything under the output
-/// subdirectories salmon owns (`aux_info`, `logs`, `libParams`). Assume a
-/// single writer and stable paths. Other names at the top of the output
-/// directory are the user's: a RAD kept there by an earlier run is a valid
-/// input.
-fn check_table_paths(args: &QuantArgs) -> Result<()> {
+/// Check stable, single-writer paths before any directory creation, table
+/// removal, mapping, or quantification. Compare writing paths to each other
+/// too. An earlier kept RAD is a valid input when this run leaves it alone.
+fn check_table_paths(args: &QuantArgs, source: &RadSource) -> Result<()> {
     fn entry(p: &std::path::Path) -> std::io::Result<PathBuf> {
         use std::path::Component;
         let absolute = std::path::absolute(p)?;
@@ -1744,23 +1741,77 @@ fn check_table_paths(args: &QuantArgs) -> Result<()> {
         }
         Err(std::io::Error::other("no resolvable parent directory"))
     }
-    let tables = [
+    // Unlike the renamed tables and JSON, these internal files are opened
+    // in place. An old link could truncate an input or another output, even
+    // when its target (e.g. quant.sf) does not exist yet.
+    fn check_in_place(path: &std::path::Path) -> Result<()> {
+        // Use the same parent resolution as the named-output check. The
+        // original path may be unresolvable until create_dir_all runs.
+        let resolved;
+        let path = if path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            resolved = entry(path)?;
+            &resolved
+        } else {
+            path
+        };
+        let meta = match path.symlink_metadata() {
+            Ok(m) => m,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(())
+            }
+            Err(e) => return Err(e.into()),
+        };
+        anyhow::ensure!(
+            !meta.is_symlink(),
+            "refusing to write through a symlink at {}",
+            path.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            anyhow::ensure!(
+                !meta.is_file() || meta.nlink() == 1,
+                "refusing to overwrite a hard-linked file at {}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    let mut outputs = [
         "quant.sf",
         "quant.genes.sf",
         "cmd_info.json",
         "lib_format_counts.json",
         "aux_info/meta_info.json",
     ]
-    .map(|name| args.output.join(name));
-    let targets: Vec<_> = tables
-        .iter()
-        .map(|table| {
-            let name = entry(table)?;
-            let resolved = name.canonicalize().ok();
-            Ok::<_, std::io::Error>((name, resolved))
-        })
-        .collect::<std::io::Result<_>>()?;
-    let paths = args
+    .map(|name| args.output.join(name))
+    .to_vec();
+    if args.dump_bias_models {
+        outputs.push(args.output.join("bias_models.txt"));
+    }
+    if args.write_rad.is_none()
+        && (args.skip_quant || (args.keep_rad && args.rad_scratch_dir.is_none()))
+    {
+        if let Some(stem) = source.intermediate_stem() {
+            outputs.push(args.output.join(format!("{stem}.rad")));
+        }
+    }
+    let mut targets = Vec::new();
+    for path in &outputs {
+        let name = entry(path)?;
+        let real = name.canonicalize().ok();
+        targets.push((path, name, real));
+    }
+    let inputs = args
         .mates1
         .iter()
         .chain(&args.mates2)
@@ -1771,15 +1822,15 @@ fn check_table_paths(args: &QuantArgs) -> Result<()> {
         .chain(&args.annotation)
         .chain(&args.genome)
         .chain(&args.gene_map)
-        .chain(&args.thread_policy)
-        .chain(&args.write_rad)
-        .chain(&args.write_mappings)
-        .chain(&args.write_bam);
-    // The directories salmon fills with its own files. Nothing the user names
-    // may live in them: the writer replaces what it finds there (the FLD, the
-    // replicates, the log) after the inputs have been read, and no list of
-    // individual names would stay complete.
-    let owned_dirs = ["aux_info", "logs", "libParams"].map(|d| args.output.join(d));
+        .chain(&args.thread_policy);
+    let reads = matches!(source, RadSource::Reads { .. });
+    let replicates = !args.skip_quant && (args.num_bootstraps > 0 || args.num_gibbs_samples > 0);
+    let mut owned_dirs = ["aux_info", "logs", "libParams"]
+        .map(|d| args.output.join(d))
+        .to_vec();
+    if replicates {
+        owned_dirs.push(args.output.join("aux_info/bootstrap"));
+    }
     let owned: Vec<_> = owned_dirs
         .iter()
         .map(|dir| {
@@ -1788,10 +1839,45 @@ fn check_table_paths(args: &QuantArgs) -> Result<()> {
             Ok::<_, std::io::Error>((name, resolved))
         })
         .collect::<std::io::Result<_>>()?;
-    for path in paths {
+    // A SAM/BAM stream or symlink is opened directly. Keep working
+    // links (including /dev/stdout) but reject a dangling target or a
+    // multiply linked regular file that might also be an input.
+    if reads {
+        for path in args.write_mappings.iter().chain(&args.write_bam) {
+            let name = entry(path)?;
+            if name.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
+                let target = name
+                    .metadata()
+                    .with_context(|| format!("resolving mapping output {}", path.display()))?;
+                #[cfg(not(unix))]
+                let _ = target;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    anyhow::ensure!(
+                        !target.is_file() || target.nlink() == 1,
+                        "refusing to follow a mapping link to a hard-linked file at {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+    // Register active side outputs first so later names are checked against them.
+    let side = args
+        .write_rad
+        .iter()
+        .map(|p| (p, args.rad.is_none()))
+        .chain(
+            args.write_mappings
+                .iter()
+                .chain(&args.write_bam)
+                .map(|p| (p, reads)),
+        );
+    for (path, writes) in side.chain(inputs.map(|p| (p, false))) {
         let name = entry(path)?;
         let real = name.canonicalize().ok();
-        for (table, (other, resolved)) in tables.iter().zip(&targets) {
+        for (table, other, resolved) in &targets {
             anyhow::ensure!(
                 name != *other
                     && real.as_ref() != Some(other)
@@ -1818,6 +1904,48 @@ fn check_table_paths(args: &QuantArgs) -> Result<()> {
                 path.display(),
                 dir.display()
             );
+        }
+        if writes {
+            targets.push((path, name, real));
+        }
+    }
+    let aux = args.output.join("aux_info");
+    for path in [
+        "libParams/flenDist.txt",
+        "logs/salmon_quant.log",
+        "aux_info/fld.gz",
+        "aux_info/ambig_info.tsv",
+        "aux_info/observed_bias.gz",
+        "aux_info/observed_bias_3p.gz",
+        "aux_info/expected_bias.gz",
+    ] {
+        check_in_place(&args.output.join(path))?;
+    }
+    if args.dump_bias_models {
+        check_in_place(&args.output.join("bias_models.txt"))?;
+    }
+    for (active, files) in [
+        (
+            replicates,
+            &["bootstrap/bootstraps.gz", "bootstrap/names.tsv.gz"][..],
+        ),
+        (reads && args.write_unmapped_names, &["unmapped_names.txt"]),
+        (args.dump_eq || args.dump_eq_weights, &["eq_classes.txt.gz"]),
+        (args.gene_map.is_some(), &[UNMATCHED_TXP_FILE]),
+        (
+            args.seq_bias,
+            &["obs5_seq.gz", "obs3_seq.gz", "exp5_seq.gz", "exp3_seq.gz"],
+        ),
+        (args.gc_bias, &["obs_gc.gz", "exp_gc.gz"]),
+        (
+            args.pos_bias,
+            &["obs5_pos.gz", "obs3_pos.gz", "exp5_pos.gz", "exp3_pos.gz"],
+        ),
+    ] {
+        if active {
+            for file in files {
+                check_in_place(&aux.join(file))?;
+            }
         }
     }
     Ok(())

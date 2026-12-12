@@ -101,7 +101,7 @@ impl RadSource {
 
     /// File stem of the intermediate RAD this source writes; `None` for a
     /// supplied RAD.
-    fn intermediate_stem(&self) -> Option<&'static str> {
+    pub(crate) fn intermediate_stem(&self) -> Option<&'static str> {
         match self {
             RadSource::Reads { .. } => Some("intermediate_mappings"),
             RadSource::TranscriptomeBam { .. } => Some("intermediate_alignments"),
