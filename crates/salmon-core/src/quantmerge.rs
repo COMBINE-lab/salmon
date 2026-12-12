@@ -98,19 +98,6 @@ pub fn merge_quants(
             )));
         }
     }
-    // The merged table replaces whatever `out_path` names, so it must not be
-    // one of the tables being merged (directly or through a link).
-    if let Ok(out) = out_path.canonicalize() {
-        for qf in quant_files {
-            if qf.canonicalize().is_ok_and(|q| q == out) {
-                return Err(invalid(format!(
-                    "the output {} is also the input {}; choose a different output path",
-                    out_path.display(),
-                    qf.display()
-                )));
-            }
-        }
-    }
     let nsamp = quant_files.len();
     let col = column.index();
 
@@ -170,6 +157,36 @@ pub fn merge_quants(
             std::fs::create_dir_all(parent)?;
         }
     }
+    // The parent now exists, including paths like new/../quant.sf. Match
+    // the file that create() would truncate, following links at both ends.
+    // Fail closed on an unexpected metadata error. Never open a FIFO just
+    // to compare its identity.
+    match std::fs::metadata(out_path) {
+        Ok(out) => {
+            for qf in quant_files {
+                #[cfg(unix)]
+                let same = {
+                    use std::os::unix::fs::MetadataExt;
+                    let input = qf.metadata()?;
+                    (input.dev(), input.ino()) == (out.dev(), out.ino())
+                };
+                #[cfg(not(unix))]
+                let same = {
+                    let _ = &out;
+                    qf.canonicalize()? == out_path.canonicalize()?
+                };
+                if same {
+                    return Err(invalid(format!(
+                        "the output {} is also the input {}; choose a different output path",
+                        out_path.display(),
+                        qf.display()
+                    )));
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
     let mut w = io::BufWriter::new(std::fs::File::create(out_path)?);
     write!(w, "Name")?;
     for n in names {
@@ -199,8 +216,6 @@ pub fn merge_quants(
 mod tests {
     use super::*;
 
-    /// Every documented alias must resolve, and an unknown name must be
-    /// rejected rather than defaulting to some column.
     /// Naming an input as the output must fail before the input is replaced.
     #[test]
     fn output_must_not_be_an_input() {
@@ -227,6 +242,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn merge_rechecks_the_destination_after_creating_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("quant.sf");
+        let body = "Name\tLength\tEffectiveLength\tTPM\tNumReads\nt\t1\t1\t1\t1\n";
+        std::fs::write(&a, body).unwrap();
+        let check = |dest: &Path| {
+            let err = merge_quants(
+                std::slice::from_ref(&a),
+                &["s".to_string()],
+                MergeColumn::Tpm,
+                "NA",
+                dest,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("is also the input"), "{err}");
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), body);
+        };
+        check(&dir.path().join("new/../quant.sf"));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("merged");
+            std::fs::hard_link(&a, &link).unwrap();
+            check(&link);
+        }
+    }
+
+    /// Every documented alias must resolve, and an unknown name must be
+    /// rejected rather than defaulting to some column.
     #[test]
     fn column_aliases() {
         assert_eq!(MergeColumn::parse("tpm"), Some(MergeColumn::Tpm));
