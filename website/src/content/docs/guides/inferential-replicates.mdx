@@ -129,14 +129,15 @@ With plain EM (`--useEM` or `--meta`) or a per-nucleotide base prior below
 0.5, keep Gibbs or choose `--gibbsPrior 0.5` or higher. Changing that prior
 changes the distribution being sampled. See [the prior settings](#prior-of-the-gibbs-samples).
 
-**Excluded classes.** If a class that holds fragments and lists more than one
-transcript has no usable raw weight, no transcript of it could have produced
-those fragments, so they say nothing about how to split them. salmon leaves the
-class out of the samples, warns with the number of classes and fragments, and
-records both in `posterior_sampler` (`dropped_classes`, `dropped_fragments`).
-The point estimate skips such a class as well when its weights are zero. For
-weights that are positive but vanishingly small the two can differ, and the
-samples then describe fewer fragments than `quant.sf`.
+**Excluded classes.** A single-transcript class keeps its fragments even if
+its weight is zero. For other classes with fragments, salmon treats a raw
+weight sum at or below the smallest positive normal double
+(approximately 2.225 × 10⁻³⁰⁸) as unusable. It excludes these classes from
+posterior sampling, warns and records the counts in
+`posterior_sampler.dropped_classes` and `posterior_sampler.dropped_fragments`.
+The point estimator uses abundance-weighted combined weights, so the total in
+`quant.sf` can differ from the total in the samples. Negative or non-finite
+weights stop posterior sampling.
 
 ## Prior of the Gibbs samples
 

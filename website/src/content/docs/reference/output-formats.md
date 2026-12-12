@@ -47,6 +47,33 @@ gzip streams; "uncompressed payload" describes the bytes *after* gunzip.
         └── bootstraps.gz           (C++-compatible)   gzip → f64[]
 ```
 
+## How the files are written
+
+Every file salmon names itself is written under a temporary name
+(`<file>.tmp.<pid>`) and renamed into place. No output is opened in place. Two
+things follow.
+
+- A run that stops partway leaves no truncated file under a real name. It may
+  leave a temporary, a `.partial` file or an `intermediate_rad.staging-*`
+  directory; these are safe to delete.
+- A symbolic or hard link at an output name is replaced by a regular file, and
+  the file it pointed to is not touched. To send output elsewhere, point `-o`
+  (or a link to the whole directory) there instead of linking single files.
+
+`--writeMappings` and `--writeBam` are the exception: given an existing
+symbolic link, FIFO or device they write straight through it, so streaming
+works. A link that dangles, or on Unix points to a file with more than one
+hard link, is rejected.
+
+Before a run starts, salmon rejects a named input or side output
+(`--writeRad`, `--writeMappings`, `--writeBam`) that is the same file as
+another side output or as something the run will write in the output
+directory: the tables, the JSON records, the RAD it will keep there, and
+`bias_models.txt` under `--dumpBiasModels`. It also rejects any named path
+inside `aux_info`, `logs` or `libParams`. A RAD kept at the top of the output
+directory by an earlier run can still be passed to `--rad`. Run one salmon per
+output directory at a time.
+
 ## C++-compatible files
 
 ### `quant.sf` — primary abundance table (TSV)
