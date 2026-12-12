@@ -480,16 +480,19 @@ pub fn write_output_set(set: &OutputSet) -> Result<()> {
         let bdir = dir.join("aux_info").join("bootstrap");
         std::fs::create_dir_all(&bdir).context("creating bootstrap dir")?;
 
-        let f = std::fs::File::create(bdir.join("names.tsv.gz"))?;
-        let mut enc = GzEncoder::new(f, Compression::new(6));
-        for (j, &i) in rows.iter().enumerate() {
-            if j > 0 {
-                enc.write_all(b"\t")?;
+        salmon_core::write_via_rename(&bdir.join("names.tsv.gz"), |f| {
+            let mut enc = GzEncoder::new(f, Compression::new(6));
+            for (j, &i) in rows.iter().enumerate() {
+                if j > 0 {
+                    enc.write_all(b"\t")?;
+                }
+                enc.write_all(set.names[i].as_bytes())?;
             }
-            enc.write_all(set.names[i].as_bytes())?;
-        }
-        enc.write_all(b"\n")?;
-        enc.finish()?;
+            enc.write_all(b"\n")?;
+            enc.finish()?;
+            Ok(())
+        })
+        .context("writing names.tsv.gz")?;
 
         // Restricted to the same rows as quant.sf so the two stay aligned
         // positionally, which is what tximport assumes.
@@ -524,18 +527,17 @@ pub fn write_output_set(set: &OutputSet) -> Result<()> {
     }
 
     std::fs::create_dir_all(dir.join("logs")).context("creating logs")?;
-    std::fs::write(dir.join("logs").join("salmon_quant.log"), set.log.render())
-        .context("writing salmon_quant.log")?;
+    salmon_core::write_via_rename(&dir.join("logs").join("salmon_quant.log"), |w| {
+        w.write_all(set.log.render().as_bytes())
+    })
+    .context("writing salmon_quant.log")?;
 
     // aux_info/ambig_info.tsv: `UniqueCount\tAmbigCount` per `quant.sf` row
     // (decoys excluded), so the two stay row-aligned as the format spec
     // promises. A cheap confidence indicator: a transcript whose evidence is
     // mostly unique is well determined, one whose evidence is mostly shared is
     // not.
-    {
-        let mut w = std::io::BufWriter::new(std::fs::File::create(
-            dir.join("aux_info").join("ambig_info.tsv"),
-        )?);
+    salmon_core::write_via_rename(&dir.join("aux_info").join("ambig_info.tsv"), |w| {
         writeln!(w, "UniqueCount\tAmbigCount")?;
         match set.ambig {
             Some((uniq, ambig)) => {
@@ -549,8 +551,9 @@ pub fn write_output_set(set: &OutputSet) -> Result<()> {
                 }
             }
         }
-        w.flush()?;
-    }
+        Ok(())
+    })
+    .context("writing ambig_info.tsv")?;
 
     // Last within this writer. The CLI can still fail during gene aggregation.
     write_json(&dir.join("aux_info").join("meta_info.json"), set.meta)

@@ -600,14 +600,27 @@ fn accumulate_vm_stats(maps_empty: bool, counters: &mut Counters) -> bool {
 /// held in memory beyond the batch that produced it.
 pub struct UnmappedWriter {
     w: std::io::BufWriter<std::fs::File>,
+    /// The exclusively created file the workers stream into.
+    staged: std::path::PathBuf,
+    /// Where `finish` publishes it.
+    path: std::path::PathBuf,
+    finished: bool,
 }
 
 impl UnmappedWriter {
-    /// Create (or truncate) `unmapped_names.txt` at `path`.
+    /// Open a staging file beside `path`; `finish` renames it to `path`.
+    /// Nothing at `path` is opened or truncated, so a link left there cannot
+    /// redirect the stream into another file.
     pub fn create(path: &std::path::Path) -> std::io::Result<Self> {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".tmp.{}", std::process::id()));
+        let (file, staged) = salmon_core::create_staging_file(std::path::Path::new(&name))?;
         Ok(Self {
             // 1 MiB: this is a bulk sequential text stream, like the SAM writer.
-            w: std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?),
+            w: std::io::BufWriter::with_capacity(1 << 20, file),
+            staged,
+            path: path.to_path_buf(),
+            finished: false,
         })
     }
 
@@ -617,11 +630,23 @@ impl UnmappedWriter {
         self.w.write_all(block.as_bytes())
     }
 
-    /// Flush buffered bytes to the file. Called once, after every worker has
-    /// finished, so a truncated file cannot be mistaken for a complete one.
+    /// Flush and publish under the real name. Called once, after every worker
+    /// has finished, so a truncated file cannot be mistaken for a complete one.
     pub fn finish(mut self) -> std::io::Result<()> {
         use std::io::Write as _;
-        self.w.flush()
+        self.w.flush()?;
+        std::fs::rename(&self.staged, &self.path)?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for UnmappedWriter {
+    /// A run that fails before `finish` removes its own staging file.
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = std::fs::remove_file(&self.staged);
+        }
     }
 }
 

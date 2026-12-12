@@ -51,8 +51,11 @@ In 2.13.0 and earlier, running salmon into a directory that already held results
 
 Now:
 - salmon writes its automatic RAD in a private `intermediate_rad.staging-*` directory and renames it into place only when the run keeps it, so nothing from an earlier run is touched on failure;
-- a named input or side-output path that collides with an output table or JSON record, or lies inside an output subdirectory salmon fills itself (`aux_info`, `logs`, `libParams`), is rejected before anything is removed, including through symlinks and parent directories that do not exist yet;
-- temporaries are created under a per-process name (`<file>.tmp.<pid>`) and never overwrite an existing file. A killed run can leave one behind; it is safe to delete.
+- a named input or side-output path is rejected before anything is created or removed when it collides with an output table, a JSON record, another side output of the same run, the RAD the run will keep in the output directory, or `bias_models.txt` under `--dumpBiasModels`, or when it lies inside an output subdirectory salmon fills itself (`aux_info`, `logs`, `libParams`). The check sees through symlinks and parent directories that do not exist yet. A RAD kept at the top of the output directory by an earlier run is still a valid `--rad` input when the new run does not write one there;
+- every file salmon names itself is written under a temporary name and renamed into place. Nothing is opened in place, so a symbolic or hard link left at an output name is replaced by a regular file and the file it pointed to is not touched;
+- temporaries and the staged RAD, SAM and BAM files are created exclusively (`<file>.tmp.<pid>`, `<file>.partial`, with a numbered suffix when the name is taken) and never overwrite an existing file. A killed run can leave one behind; it is safe to delete;
+- `--writeMappings` and `--writeBam` still write directly through an existing symbolic link, FIFO or device. A link that dangles, or (on Unix) points to a file with more than one hard link, is rejected;
+- `salmon quantmerge` refuses an output path that is one of its inputs.
 
 Within the output writer, `cmd_info.json` is written first and `aux_info/meta_info.json` last, both through a temporary name. A run whose supporting outputs fail (replicates, bias dumps, the command record) therefore leaves no new `meta_info.json`. Two limits remain:
 - gene-level aggregation (`-g`) runs after the writer, so its failure leaves a complete transcript-level result and a nonzero exit;

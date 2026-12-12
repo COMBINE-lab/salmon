@@ -1570,37 +1570,136 @@ fn named_inputs_and_outputs_must_survive_publication() {
     }
 }
 
+/// Every file a run publishes replaces its directory entry; none is opened
+/// in place. So a link left at any output name (to an input, to another
+/// result, to anything) cannot redirect a write: the target keeps its bytes
+/// and the run still produces a regular file there. The file list comes from
+/// a real run with the optional outputs on, so a writer added later is
+/// covered without editing this test.
 #[cfg(unix)]
 #[test]
-fn auxiliary_links_cannot_redirect_output() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let out = root.join("result");
-    let source = root.join("in.rad");
-    std::fs::write(&source, b"keep").unwrap();
-    std::fs::create_dir_all(out.join("logs")).unwrap();
-    let log = out.join("logs/salmon_quant.log");
-    let indirect = out.join("missing/..");
-    for dest in [Some(source.clone()), Some(out.join("quant.sf")), None] {
-        if let Some(p) = dest {
-            std::os::unix::fs::symlink(p, &log).unwrap();
-        } else {
-            std::fs::hard_link(&source, &log).unwrap();
+fn links_at_output_names_never_redirect_a_write() {
+    fn files(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.push(p.strip_prefix(root).unwrap().to_path_buf());
+                }
+            }
         }
-        let result = run(&[
-            os("quant"),
-            os("--rad"),
-            source.as_os_str(),
-            os("-o"),
-            indirect.as_os_str(),
-        ]);
-        let msg = String::from_utf8_lossy(&result.stderr);
-        assert!(
-            !result.status.success() && msg.contains("refusing to"),
-            "{msg}"
-        );
-        assert_eq!(std::fs::read(&source).unwrap(), b"keep");
-        assert!(!out.join("aux_info").exists());
-        std::fs::remove_file(&log).unwrap();
+        out.sort();
+        out
     }
+    let dir = tempfile::tempdir().unwrap();
+    let fx = fixture(dir.path());
+    let genes = dir.path().join("genes.tsv");
+    std::fs::write(&genes, "txA\tgeneA\n").unwrap();
+    let quant = |out: &Path| {
+        let o = run(&[
+            os("quant"),
+            os("-i"),
+            fx.index.as_os_str(),
+            os("-l"),
+            os("A"),
+            os("-1"),
+            fx.r1.as_os_str(),
+            os("-2"),
+            fx.r2.as_os_str(),
+            os("-p"),
+            os("2"),
+            os("--seqBias"),
+            os("--gcBias"),
+            os("--posBias"),
+            os("--dumpBiasModels"),
+            os("--dumpEq"),
+            os("--writeUnmappedNames"),
+            os("--keepRad"),
+            os("--numBootstraps"),
+            os("2"),
+            os("-g"),
+            genes.as_os_str(),
+            os("-o"),
+            out.as_os_str(),
+        ]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    let reference = dir.path().join("reference");
+    quant(&reference);
+    let names = files(&reference);
+    for expected in [
+        "quant.sf",
+        "quant.genes.sf",
+        "cmd_info.json",
+        "lib_format_counts.json",
+        "bias_models.txt",
+        "intermediate_mappings.rad",
+        "logs/salmon_quant.log",
+        "libParams/flenDist.txt",
+        "aux_info/meta_info.json",
+        "aux_info/fld.gz",
+        "aux_info/ambig_info.tsv",
+        "aux_info/eq_classes.txt.gz",
+        "aux_info/unmapped_names.txt",
+        "aux_info/genemap_unmatched_txps.json",
+        "aux_info/bootstrap/bootstraps.gz",
+        "aux_info/bootstrap/names.tsv.gz",
+        "aux_info/obs_gc.gz",
+        "aux_info/exp5_pos.gz",
+        "aux_info/obs5_seq.gz",
+    ] {
+        assert!(
+            names.iter().any(|n| n == Path::new(expected)),
+            "the reference run did not write {expected}: {names:?}"
+        );
+    }
+    for hard in [false, true] {
+        // One run per link kind, with a link at every output name at once.
+        let out = dir.path().join(if hard { "hard" } else { "soft" });
+        let keep = dir
+            .path()
+            .join(if hard { "keep-hard" } else { "keep-soft" });
+        std::fs::create_dir(&keep).unwrap();
+        for (i, name) in names.iter().enumerate() {
+            let target = keep.join(i.to_string());
+            std::fs::write(&target, b"keep").unwrap();
+            let link = out.join(name);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            if hard {
+                std::fs::hard_link(&target, &link).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+            }
+        }
+        quant(&out);
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(
+                std::fs::read(keep.join(i.to_string())).unwrap(),
+                b"keep",
+                "the write to {} went through a {} link",
+                name.display(),
+                if hard { "hard" } else { "symbolic" }
+            );
+            let meta = out.join(name).symlink_metadata().unwrap();
+            assert!(meta.is_file(), "{} is not a regular file", name.display());
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(meta.nlink(), 1, "{} is still a hard link", name.display());
+        }
+        assert_eq!(files(&out), names);
+    }
+    // A log link to this run's own future table must not corrupt the table.
+    let out = dir.path().join("cross");
+    std::fs::create_dir_all(out.join("logs")).unwrap();
+    std::os::unix::fs::symlink(out.join("quant.sf"), out.join("logs/salmon_quant.log")).unwrap();
+    quant(&out);
+    let table = std::fs::read_to_string(out.join("quant.sf")).unwrap();
+    assert!(table.starts_with("Name\tLength"), "{table}");
+    assert_eq!(
+        std::fs::read(out.join("quant.sf")).unwrap(),
+        std::fs::read(reference.join("quant.sf")).unwrap()
+    );
 }

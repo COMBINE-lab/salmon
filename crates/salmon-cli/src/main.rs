@@ -1703,6 +1703,13 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
 /// Check stable, single-writer paths before any directory creation, table
 /// removal, mapping, or quantification. Compare writing paths to each other
 /// too. An earlier kept RAD is a valid input when this run leaves it alone.
+///
+/// This covers what the user names. The files salmon names itself need no
+/// list here: every one is published by renaming a temporary over its
+/// directory entry (`salmon_core::write_via_rename`), so a link left at such
+/// a name is replaced and its target is never opened. What rename cannot
+/// protect is an input that *is* such an entry, hence the owned
+/// subdirectories below.
 fn check_table_paths(args: &QuantArgs, source: &RadSource) -> Result<()> {
     fn entry(p: &std::path::Path) -> std::io::Result<PathBuf> {
         use std::path::Component;
@@ -1741,51 +1748,6 @@ fn check_table_paths(args: &QuantArgs, source: &RadSource) -> Result<()> {
         }
         Err(std::io::Error::other("no resolvable parent directory"))
     }
-    // Unlike the renamed tables and JSON, these internal files are opened
-    // in place. An old link could truncate an input or another output, even
-    // when its target (e.g. quant.sf) does not exist yet.
-    fn check_in_place(path: &std::path::Path) -> Result<()> {
-        // Use the same parent resolution as the named-output check. The
-        // original path may be unresolvable until create_dir_all runs.
-        let resolved;
-        let path = if path
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-        {
-            resolved = entry(path)?;
-            &resolved
-        } else {
-            path
-        };
-        let meta = match path.symlink_metadata() {
-            Ok(m) => m,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(())
-            }
-            Err(e) => return Err(e.into()),
-        };
-        anyhow::ensure!(
-            !meta.is_symlink(),
-            "refusing to write through a symlink at {}",
-            path.display()
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            anyhow::ensure!(
-                !meta.is_file() || meta.nlink() == 1,
-                "refusing to overwrite a hard-linked file at {}",
-                path.display()
-            );
-        }
-        Ok(())
-    }
-
     let mut outputs = [
         "quant.sf",
         "quant.genes.sf",
@@ -1907,45 +1869,6 @@ fn check_table_paths(args: &QuantArgs, source: &RadSource) -> Result<()> {
         }
         if writes {
             targets.push((path, name, real));
-        }
-    }
-    let aux = args.output.join("aux_info");
-    for path in [
-        "libParams/flenDist.txt",
-        "logs/salmon_quant.log",
-        "aux_info/fld.gz",
-        "aux_info/ambig_info.tsv",
-        "aux_info/observed_bias.gz",
-        "aux_info/observed_bias_3p.gz",
-        "aux_info/expected_bias.gz",
-    ] {
-        check_in_place(&args.output.join(path))?;
-    }
-    if args.dump_bias_models {
-        check_in_place(&args.output.join("bias_models.txt"))?;
-    }
-    for (active, files) in [
-        (
-            replicates,
-            &["bootstrap/bootstraps.gz", "bootstrap/names.tsv.gz"][..],
-        ),
-        (reads && args.write_unmapped_names, &["unmapped_names.txt"]),
-        (args.dump_eq || args.dump_eq_weights, &["eq_classes.txt.gz"]),
-        (args.gene_map.is_some(), &[UNMATCHED_TXP_FILE]),
-        (
-            args.seq_bias,
-            &["obs5_seq.gz", "obs3_seq.gz", "exp5_seq.gz", "exp3_seq.gz"],
-        ),
-        (args.gc_bias, &["obs_gc.gz", "exp_gc.gz"]),
-        (
-            args.pos_bias,
-            &["obs5_pos.gz", "obs3_pos.gz", "exp5_pos.gz", "exp3_pos.gz"],
-        ),
-    ] {
-        if active {
-            for file in files {
-                check_in_place(&aux.join(file))?;
-            }
         }
     }
     Ok(())

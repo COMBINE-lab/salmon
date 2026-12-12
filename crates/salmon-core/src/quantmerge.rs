@@ -98,6 +98,19 @@ pub fn merge_quants(
             )));
         }
     }
+    // The merged table replaces whatever `out_path` names, so it must not be
+    // one of the tables being merged (directly or through a link).
+    if let Ok(out) = out_path.canonicalize() {
+        for qf in quant_files {
+            if qf.canonicalize().is_ok_and(|q| q == out) {
+                return Err(invalid(format!(
+                    "the output {} is also the input {}; choose a different output path",
+                    out_path.display(),
+                    qf.display()
+                )));
+            }
+        }
+    }
     let nsamp = quant_files.len();
     let col = column.index();
 
@@ -188,6 +201,32 @@ mod tests {
 
     /// Every documented alias must resolve, and an unknown name must be
     /// rejected rather than defaulting to some column.
+    /// Naming an input as the output must fail before the input is replaced.
+    #[test]
+    fn output_must_not_be_an_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.sf");
+        let body = "Name\tLength\tEffectiveLength\tTPM\tNumReads\nt\t1\t1\t1\t1\n";
+        std::fs::write(&a, body).unwrap();
+        let alias = dir.path().join("alias.sf");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&a, &alias).unwrap();
+        #[cfg(not(unix))]
+        let alias = a.clone();
+        for out in [&a, &alias] {
+            let err = merge_quants(
+                std::slice::from_ref(&a),
+                &["s".to_string()],
+                MergeColumn::Tpm,
+                "NA",
+                out,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("is also the input"), "{err}");
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), body);
+        }
+    }
+
     #[test]
     fn column_aliases() {
         assert_eq!(MergeColumn::parse("tpm"), Some(MergeColumn::Tpm));

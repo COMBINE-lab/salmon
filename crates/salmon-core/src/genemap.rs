@@ -432,9 +432,7 @@ fn write_unmatched_list(path: &Path, unmatched: &[&str]) -> io::Result<()> {
     // greppable as the text version it replaces.
     let doc = serde_json::json!({ UNMATCHED_JSON_KEY: unmatched });
     let body = serde_json::to_string_pretty(&doc).map_err(io::Error::other)?;
-    let mut w = io::BufWriter::new(std::fs::File::create(path)?);
-    writeln!(w, "{body}")?;
-    w.flush()
+    crate::write_via_rename(path, |w| writeln!(w, "{body}"))
 }
 
 #[cfg(test)]
