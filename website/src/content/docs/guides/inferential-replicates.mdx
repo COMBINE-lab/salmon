@@ -179,11 +179,12 @@ about `F / (u + 2F)` of the shared fragments: 8% at `F = 1` and `u = 10`, under
   were exactly zero in 98% of samples: no spread at all, although their
   abundance is uncertain.
 
-The defaults are salmon's long-standing ones. In our simulated two-group
-experiments the prior of 1 gave edgeR the most power, while smaller priors
-(around 0.03) helped swish at low depth; it remains the default while other
-values are evaluated. Use
-`--gibbsPrior` to choose explicitly. For example, set the same prior under
+The default prior for these draws may be lowered in a later release. It is 1
+per transcript under VBEM, and in our simulations smaller priors gave
+better-calibrated draws. Pass `--gibbsPrior 1` to keep today's draws whatever
+the default becomes. `meta_info.json` records the prior each run used.
+
+`--gibbsPrior` can also set the same prior under
 `--useEM` as under VBEM, or allow `--posteriorSampler nuts` under `--useEM`
 (which needs 0.5 or more):
 
