@@ -612,9 +612,7 @@ impl UnmappedWriter {
     /// Nothing at `path` is opened or truncated, so a link left there cannot
     /// redirect the stream into another file.
     pub fn create(path: &std::path::Path) -> std::io::Result<Self> {
-        let mut name = path.as_os_str().to_owned();
-        name.push(format!(".tmp.{}", std::process::id()));
-        let (file, staged) = salmon_core::create_staging_file(std::path::Path::new(&name))?;
+        let (file, staged) = salmon_core::stage_output(path)?;
         Ok(Self {
             // 1 MiB: this is a bulk sequential text stream, like the SAM writer.
             w: std::io::BufWriter::with_capacity(1 << 20, file),

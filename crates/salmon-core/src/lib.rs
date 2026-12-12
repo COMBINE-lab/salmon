@@ -106,9 +106,45 @@ pub fn staging_paths(preferred: &std::path::Path) -> impl Iterator<Item = std::p
 pub fn create_staging_file(
     preferred: &std::path::Path,
 ) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
+    open_stage(
+        preferred,
+        std::fs::OpenOptions::new().read(true).write(true),
+    )
+}
+
+/// Internal outputs and unmapped names share the same temporary naming and
+/// permission rules. Apply the limit before any data can become visible.
+#[doc(hidden)]
+pub fn stage_output(
+    path: &std::path::Path,
+) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".tmp.{}", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        match path.symlink_metadata() {
+            Ok(old) if old.is_file() => {
+                options.mode(old.permissions().mode() & 0o666);
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+    }
+    open_stage(std::path::Path::new(&name), &mut options)
+}
+
+fn open_stage(
+    preferred: &std::path::Path,
+    options: &mut std::fs::OpenOptions,
+) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
+    options.create_new(true);
     let mut names = staging_paths(preferred).peekable();
     while let Some(candidate) = names.next() {
-        match std::fs::File::create_new(&candidate) {
+        match options.open(&candidate) {
             Ok(file) => return Ok((file, candidate)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && names.peek().is_some() => (),
             Err(e) => return Err(e),
@@ -118,12 +154,9 @@ pub fn create_staging_file(
 }
 
 /// Rename the finished staging file `staged` over `path`.
-///
-/// Replacing a regular file keeps its permissions, as writing it in place
-/// did: a log made private stays private across a rerun. A link at `path` is
-/// not followed, so its target's mode is neither copied nor changed.
 #[doc(hidden)]
 pub fn publish_staged(staged: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(not(unix))]
     if let Ok(old) = path.symlink_metadata() {
         if old.is_file() {
             std::fs::set_permissions(staged, old.permissions())?;
@@ -143,9 +176,7 @@ pub fn write_via_rename(
     // own (`<path>.tmp.<pid>`, then `.<pid>.<n>`), so it never truncates a
     // file it did not create (a user's `<path>.tmp`, a symlink) and a
     // temporary stranded by a killed run does not block the next one.
-    let mut name = path.as_os_str().to_owned();
-    name.push(format!(".tmp.{}", std::process::id()));
-    let (file, tmp) = create_staging_file(std::path::Path::new(&name))?;
+    let (file, tmp) = stage_output(path)?;
     let result = (|| {
         let mut w = std::io::BufWriter::new(file);
         write(&mut w)?;
@@ -332,7 +363,11 @@ mod publication_tests {
         let path = dir.path().join("log");
         fs::write(&path, "old").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        write_via_rename(&path, |w| w.write_all(b"new")).unwrap();
+        write_via_rename(&path, |w| {
+            assert_eq!(w.get_ref().metadata()?.permissions().mode() & 0o077, 0);
+            w.write_all(b"new")
+        })
+        .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
