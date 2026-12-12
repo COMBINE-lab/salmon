@@ -1855,6 +1855,18 @@ fn check_table_paths(args: &QuantArgs, source: &RadSource) -> Result<()> {
                         rad.display()
                     );
                 }
+                // The other direction works today only because the mapping
+                // file is published first. Do not depend on that order.
+                let mut partial = name.clone().into_os_string();
+                partial.push(".partial");
+                let rad_name = entry(rad)?;
+                anyhow::ensure!(
+                    !salmon_core::staging_paths(std::path::Path::new(&partial))
+                        .any(|p| p == rad_name),
+                    "{} conflicts with a mapping staging path for {}",
+                    rad.display(),
+                    path.display()
+                );
             }
             if name.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
                 let target = name

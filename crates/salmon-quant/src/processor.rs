@@ -635,7 +635,7 @@ impl UnmappedWriter {
     pub fn finish(mut self) -> std::io::Result<()> {
         use std::io::Write as _;
         self.w.flush()?;
-        std::fs::rename(&self.staged, &self.path)?;
+        salmon_core::publish_staged(&self.staged, &self.path)?;
         self.finished = true;
         Ok(())
     }

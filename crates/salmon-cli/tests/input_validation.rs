@@ -1776,3 +1776,41 @@ fn mapping_output_cannot_take_a_rad_staging_name() {
         assert!(!tmp.path().join("out").exists());
     }
 }
+
+/// `index_artifacts` is a list of names, so it can fall behind the index
+/// builder. Every file a fresh index holds must be on it.
+#[test]
+fn every_index_file_is_a_protected_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fx = fixture(tmp.path());
+    let listed = salmon_index::index_artifacts(&fx.index);
+    let mut seen = 0;
+    for e in std::fs::read_dir(&fx.index).unwrap() {
+        let p = e.unwrap().path();
+        assert!(p.is_file(), "{} is not a file", p.display());
+        assert!(listed.contains(&p), "{} is not protected", p.display());
+        seen += 1;
+    }
+    assert!(seen >= 8, "the index holds only {seen} files");
+}
+
+#[cfg(unix)]
+#[test]
+fn rad_output_cannot_take_a_mapping_staging_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    for suffix in ["", ".1", ".64"] {
+        let rad = format!("m.sam.partial{suffix}");
+        let result = Command::new(SALMON)
+            .current_dir(tmp.path())
+            .args(["quant", "-i", "absent", "-r", "reads", "-o", "out"])
+            .args(["--writeMappings", "m.sam", "--writeRad", &rad])
+            .output()
+            .unwrap();
+        let msg = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && msg.contains("mapping staging path"),
+            "{msg}"
+        );
+        assert!(!tmp.path().join("out").exists());
+    }
+}

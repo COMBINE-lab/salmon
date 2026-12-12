@@ -55,7 +55,9 @@ Now:
 - every file salmon names itself is written under a temporary name and renamed into place. Nothing is opened in place, so a symbolic or hard link left at an output name is replaced by a regular file and the file it pointed to is not touched;
 - temporaries and the staged RAD, SAM and BAM files are created exclusively (`<file>.tmp.<pid>`, `<file>.partial`, with a numbered suffix when the name is taken) and never overwrite an existing file. A killed run can leave one behind; it is safe to delete;
 - `--writeMappings` and `--writeBam` still write directly through an existing symbolic link, FIFO or device. A link that dangles, or (on Unix) points to a file with more than one hard link, is rejected;
-- `salmon quantmerge` refuses an output path that is one of its inputs.
+- in reads mode the same check covers the index files, the links a named path passes through, and the staging names of `--writeRad` and `--writeMappings`/`--writeBam` against each other's destinations;
+- a file salmon replaces keeps the permissions of the regular file it replaces;
+- `salmon quantmerge` refuses an output that is one of its inputs, compared by file identity on Unix (so through hard links too) after the output's parent directory exists. The merged table is still written directly, so a failed write can leave it incomplete.
 
 Within the output writer, `cmd_info.json` is written first and `aux_info/meta_info.json` last, both through a temporary name. A run whose supporting outputs fail (replicates, bias dumps, the command record) therefore leaves no new `meta_info.json`. Two limits remain:
 - gene-level aggregation (`-g`) runs after the writer, so its failure leaves a complete transcript-level result and a nonzero exit;

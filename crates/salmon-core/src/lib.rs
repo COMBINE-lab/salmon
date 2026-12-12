@@ -117,6 +117,21 @@ pub fn create_staging_file(
     unreachable!()
 }
 
+/// Rename the finished staging file `staged` over `path`.
+///
+/// Replacing a regular file keeps its permissions, as writing it in place
+/// did: a log made private stays private across a rerun. A link at `path` is
+/// not followed, so its target's mode is neither copied nor changed.
+#[doc(hidden)]
+pub fn publish_staged(staged: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    if let Ok(old) = path.symlink_metadata() {
+        if old.is_file() {
+            std::fs::set_permissions(staged, old.permissions())?;
+        }
+    }
+    std::fs::rename(staged, path)
+}
+
 /// Write `path` through a temporary name and rename it into place, so a run
 /// killed mid-write leaves no truncated file under the real name.
 pub fn write_via_rename(
@@ -136,7 +151,7 @@ pub fn write_via_rename(
         write(&mut w)?;
         w.flush()?;
         drop(w);
-        std::fs::rename(&tmp, path)
+        publish_staged(std::path::Path::new(&tmp), path)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -308,6 +323,35 @@ impl<'a> IntoIterator for &'a RefSeqs {
 mod publication_tests {
     use super::*;
     use std::{fs, io, io::Write};
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        write_via_rename(&path, |w| w.write_all(b"new")).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // A link is replaced; its target's mode is neither copied nor changed.
+        let target = dir.path().join("target");
+        fs::write(&target, "t").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o400)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_via_rename(&link, |w| w.write_all(b"new")).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(fs::read(&target).unwrap(), b"t");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+    }
 
     #[test]
     fn removes_only_its_own_temporary_on_failure() {
