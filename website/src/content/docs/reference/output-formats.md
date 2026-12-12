@@ -49,30 +49,35 @@ gzip streams; "uncompressed payload" describes the bytes *after* gunzip.
 
 ## How the files are written
 
-Every file salmon names itself is written under a temporary name
-(`<file>.tmp.<pid>`) and renamed into place. No output is opened in place. Two
-things follow.
+Use one writer and a fresh directory for each run. Check the exit status
+before using the results. A run can publish some files and then fail. A
+rerun can also leave older files in the same directory.
 
-- A run that stops partway leaves no truncated file under a real name. It may
-  leave a temporary, a `.partial` file or an `intermediate_rad.staging-*`
-  directory; these are safe to delete.
-- A symbolic or hard link at an output name is replaced by a regular file, and
-  the file it pointed to is not touched. To send output elsewhere, point `-o`
-  (or a link to the whole directory) there instead of linking single files.
+`salmon quant` writes each of its own files under a temporary name and
+renames it into place. A file that replaces a regular file keeps that file's
+permissions. A new file, or one that replaces a link, gets the process's
+creation permissions. For private results, use a private directory and a
+restrictive umask. A link at the destination is replaced by a regular
+file without writing through that link. Redirect the directory with `-o` if
+you want results elsewhere. A failed mapping pass can leave a previous
+`unmapped_names.txt` in place.
 
-`--writeMappings` and `--writeBam` are the exception: given an existing
-symbolic link, FIFO or device they write straight through it, so streaming
-works. A link that dangles, or on Unix points to a file with more than one
-hard link, is rejected.
+An interrupted run may leave files ending in `.tmp.<pid>`, `.partial-<pid>`
+or `.partial`, sometimes with a numeric suffix, or a directory named
+`intermediate_rad.staging-*`. Other files may already have similar names.
+Confirm ownership and wait for the writer to stop before cleaning up.
 
-Before a run starts, salmon rejects a named input or side output
-(`--writeRad`, `--writeMappings`, `--writeBam`) that is the same file as
-another side output or as something the run will write in the output
-directory: the tables, the JSON records, the RAD it will keep there, and
-`bias_models.txt` under `--dumpBiasModels`. It also rejects any named path
-inside `aux_info`, `logs` or `libParams`. A RAD kept at the top of the output
-directory by an earlier run can still be passed to `--rad`. Run one salmon per
-output directory at a time.
+`--writeMappings` and `--writeBam` write directly through a working symbolic
+link, FIFO or device. A failed run can leave such a stream incomplete.
+Dangling links are rejected. On Unix the CLI also rejects mapping links to
+regular files with multiple hard links.
+
+Keep inputs and requested outputs separate, including index files in reads
+mode. Keep named paths and their links out of `aux_info`, `logs` and
+`libParams`. Use distinct destinations when combining `--writeRad` with
+`--writeMappings` or `--writeBam`. Avoid staging names.
+A RAD kept at the top of the output directory by an earlier run can still
+be passed to `--rad`.
 
 ## C++-compatible files
 
