@@ -132,15 +132,10 @@ impl RadOutputWriter {
         // one up believing it is complete. Rename rather than delete-on-error,
         // because rename is atomic and also covers `SIGKILL`, where no cleanup
         // code of ours would run at all.
-        let partial_path = partial_path_for(path);
-        // `BufWriter` batches small writes into large ones; without it every
-        // chunk append would become a separate system call.
-        let file = BufWriter::new(
-            File::create(&partial_path)
-                .with_context(|| format!("creating RAD output file {}", partial_path.display()))?,
-        );
-        // Writing the prelude here means the file is valid (if empty) from the
-        // moment it is created.
+        let preferred = partial_path_for(path);
+        let (file, partial_path) = salmon_core::create_staging_file(&preferred)
+            .with_context(|| format!("creating RAD output file {}", preferred.display()))?;
+        let file = BufWriter::new(file);
         let fw = RadFileWriter::new(file, &prelude, &file_tag_map)?;
         Ok(Self {
             final_path: path.to_path_buf(),

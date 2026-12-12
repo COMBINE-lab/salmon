@@ -32,8 +32,7 @@ impl SamWriter {
                     .with_context(|| format!("creating SAM output dir {}", parent.display()))?;
             }
         }
-        let staged = crate::bam::staging_path(path);
-        let file = std::fs::File::create(staged.as_deref().unwrap_or(path))
+        let (file, staged) = crate::bam::open_mapping_output(path)
             .with_context(|| format!("creating SAM output {}", path.display()))?;
         let mut writer: Box<dyn Write + Send> =
             Box::new(std::io::BufWriter::with_capacity(1 << 20, file));

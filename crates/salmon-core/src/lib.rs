@@ -72,6 +72,28 @@ pub fn asctime_now() -> String {
         .to_string()
 }
 
+/// Open a new staging file without truncating an occupied name or following
+/// a symlink. Return the actual name so the caller only publishes or removes
+/// the file it created.
+#[doc(hidden)]
+pub fn create_staging_file(
+    preferred: &std::path::Path,
+) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
+    let mut candidate = preferred.to_path_buf();
+    for attempt in 1..=65 {
+        match std::fs::File::create_new(&candidate) {
+            Ok(file) => return Ok((file, candidate)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 65 => {
+                let mut next = preferred.as_os_str().to_owned();
+                next.push(format!(".{attempt}"));
+                candidate = next.into();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
 /// Write `path` through a temporary name and rename it into place, so a run
 /// killed mid-write leaves no truncated file under the real name.
 pub fn write_via_rename(
@@ -83,23 +105,9 @@ pub fn write_via_rename(
     // own (`<path>.tmp.<pid>`, then `.<pid>.<n>`), so it never truncates a
     // file it did not create (a user's `<path>.tmp`, a symlink) and a
     // temporary stranded by a killed run does not block the next one.
-    let (file, tmp) = {
-        let mut attempt = 0u32;
-        loop {
-            let mut tmp = path.as_os_str().to_owned();
-            tmp.push(format!(".tmp.{}", std::process::id()));
-            if attempt > 0 {
-                tmp.push(format!(".{attempt}"));
-            }
-            match std::fs::File::create_new(&tmp) {
-                Ok(f) => break (f, tmp),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 64 => {
-                    attempt += 1;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    };
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".tmp.{}", std::process::id()));
+    let (file, tmp) = create_staging_file(std::path::Path::new(&name))?;
     let result = (|| {
         let mut w = std::io::BufWriter::new(file);
         write(&mut w)?;
