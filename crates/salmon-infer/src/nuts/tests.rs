@@ -36,6 +36,26 @@ fn packed(classes: &[(Vec<u32>, Vec<f64>, u64)], num_txps: usize) -> PackedEqCla
     }
 }
 
+#[test]
+fn repeated_only_label_is_a_unique_count_in_a_direct_component() {
+    let _guard = lock();
+    let sample = |ids: Vec<u32>, weights: Vec<f64>| {
+        let data = packed(
+            &[
+                (ids, weights, 100),
+                (vec![0], vec![1.0], 8),
+                (vec![1], vec![1.0], 100),
+            ],
+            2,
+        );
+        nuts_draws(&data, &[1000.0; 2], &[0.5; 2], 100, 1, 453).0
+    };
+    assert_eq!(
+        sample(vec![0, 0], vec![0.25, 0.75]),
+        sample(vec![0], vec![1.0])
+    );
+}
+
 /// `A_ct = w / (β + effLen_t)` for the multi-transcript classes, and the
 /// shapes (prior + unique), as the sampler sees them.
 fn nu_model(
@@ -518,6 +538,7 @@ fn sub_minimum_prior_is_an_internal_error() {
 
 #[test]
 fn kernel_fallbacks() {
+    let _g = lock();
     // a dense precision that is not positive definite: diagonal metric
     let g = vec![1.0, 2.0, 2.0, 1.0];
     let (k, _) = choose_kernel(false, g, &[1.0, 1.0]);

@@ -211,7 +211,13 @@ pub fn nuts_draws(
             // one transcript: its posterior is Gamma(shape, 1), drawn directly
             st.direct_components = 1;
             let t = txps[0] as usize;
-            let shape = prior[t] + layout.unique[t];
+            // A multi-entry row can still name only this transcript.
+            let repeated: f64 = layout
+                .comp_classes(c)
+                .iter()
+                .map(|&ci| p.counts[ci as usize] as f64)
+                .sum();
+            let shape = prior[t] + layout.unique[t] + repeated;
             let mut rng = block_rng(seed_c, 0, 0);
             let g = rand_distr::Gamma::new(shape, 1.0).expect("Gamma shape must be positive");
             (0..num_samples)
