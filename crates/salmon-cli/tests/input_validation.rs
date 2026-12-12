@@ -1703,3 +1703,76 @@ fn links_at_output_names_never_redirect_a_write() {
         std::fs::read(reference.join("quant.sf")).unwrap()
     );
 }
+
+#[test]
+fn a_side_output_cannot_replace_an_index_component() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fx = fixture(tmp.path());
+    let out = tmp.path().join("result");
+    for name in ["info.json", "refseq.bin", "index.ssi", "index.ssi.mphf"] {
+        let input = fx.index.join(name);
+        let original = std::fs::read(&input).unwrap();
+        let result = run(&[
+            os("quant"),
+            os("-i"),
+            fx.index.as_os_str(),
+            os("-r"),
+            fx.se.as_os_str(),
+            os("-o"),
+            out.as_os_str(),
+            os("--writeRad"),
+            input.as_os_str(),
+        ]);
+        let msg = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && msg.contains("conflicts with the output"),
+            "{msg}"
+        );
+        assert_eq!(std::fs::read(input).unwrap(), original);
+        assert!(!out.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_input_cannot_depend_on_a_link_that_will_be_replaced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let out = dir.join("out");
+    std::fs::create_dir_all(out.join("aux_info")).unwrap();
+    let external = dir.join("saved");
+    std::fs::write(&external, b"unchanged").unwrap();
+    std::os::unix::fs::symlink("../../saved", out.join("aux_info/fld.gz")).unwrap();
+    let alias = dir.join("input.rad");
+    std::os::unix::fs::symlink("out/aux_info/fld.gz", &alias).unwrap();
+    let result = run(&[
+        os("quant"),
+        os("--rad"),
+        alias.as_os_str(),
+        os("-o"),
+        out.as_os_str(),
+    ]);
+    let msg = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !result.status.success() && msg.contains("is inside"),
+        "{msg}"
+    );
+    assert_eq!(std::fs::read(alias).unwrap(), b"unchanged");
+}
+
+#[cfg(unix)]
+#[test]
+fn mapping_output_cannot_take_a_rad_staging_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    for suffix in ["", ".1", ".64"] {
+        let result=Command::new("sh").current_dir(tmp.path())
+            .args(["-c",r#"exec "$1" quant -i absent -r reads -o out --skipQuant --writeRad result --writeMappings "result.partial-$$$2""#,
+                "test",SALMON,suffix]).output().unwrap();
+        let msg = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && msg.contains("RAD staging path"),
+            "{msg}"
+        );
+        assert!(!tmp.path().join("out").exists());
+    }
+}

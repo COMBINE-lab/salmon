@@ -72,6 +72,33 @@ pub fn asctime_now() -> String {
         .to_string()
 }
 
+/// The sibling path a RAD file is written to before it is finalized.
+///
+/// Keeping it next to the destination (rather than in a temp dir) means the
+/// final rename is within one filesystem, so it is atomic; a cross-device rename
+/// would degrade to a copy and reintroduce the partial-file window this exists
+/// to close. The pid keeps concurrent runs targeting the same output from
+/// colliding.
+#[doc(hidden)]
+pub fn rad_partial_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".partial-{}", std::process::id()));
+    path.with_file_name(name)
+}
+
+/// Names a staged write may claim, in retry order. The CLI also uses
+/// this sequence to keep the destinations of concurrent sinks separate.
+#[doc(hidden)]
+pub fn staging_paths(preferred: &std::path::Path) -> impl Iterator<Item = std::path::PathBuf> + '_ {
+    (0..=64).map(move |attempt| {
+        let mut name = preferred.as_os_str().to_owned();
+        if attempt != 0 {
+            name.push(format!(".{attempt}"));
+        }
+        name.into()
+    })
+}
+
 /// Open a new staging file without truncating an occupied name or following
 /// a symlink. Return the actual name so the caller only publishes or removes
 /// the file it created.
@@ -79,15 +106,11 @@ pub fn asctime_now() -> String {
 pub fn create_staging_file(
     preferred: &std::path::Path,
 ) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
-    let mut candidate = preferred.to_path_buf();
-    for attempt in 1..=65 {
+    let mut names = staging_paths(preferred).peekable();
+    while let Some(candidate) = names.next() {
         match std::fs::File::create_new(&candidate) {
             Ok(file) => return Ok((file, candidate)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 65 => {
-                let mut next = preferred.as_os_str().to_owned();
-                next.push(format!(".{attempt}"));
-                candidate = next.into();
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && names.peek().is_some() => (),
             Err(e) => return Err(e),
         }
     }

@@ -1748,6 +1748,31 @@ fn check_table_paths(args: &QuantArgs, source: &RadSource) -> Result<()> {
         }
         Err(std::io::Error::other("no resolvable parent directory"))
     }
+    // A file link can pass through an entry that the run will replace.
+    // Checking just the first and last names would miss that dependency.
+    // Keep unresolved streams (e.g. /dev/stdout to a pipe) as single names.
+    fn file_names(path: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
+        let mut current = entry(path)?;
+        let Ok(target) = current.canonicalize() else {
+            return Ok(vec![current]);
+        };
+        let mut names = Vec::new();
+        while current != target && current.is_symlink() {
+            let link = current.read_link()?;
+            let next = entry(&current.with_file_name(link))?;
+            names.push(current);
+            if names.contains(&next) {
+                return Err(std::io::Error::other("cycle in output or input links"));
+            }
+            current = next;
+        }
+        if current != target {
+            names.push(current);
+        }
+        names.push(target);
+        Ok(names)
+    }
+
     let mut outputs = [
         "quant.sf",
         "quant.genes.sf",
@@ -1769,10 +1794,15 @@ fn check_table_paths(args: &QuantArgs, source: &RadSource) -> Result<()> {
     }
     let mut targets = Vec::new();
     for path in &outputs {
-        let name = entry(path)?;
-        let real = name.canonicalize().ok();
-        targets.push((path, name, real));
+        targets.push((path, file_names(path)?));
     }
+    // The index is a directory of inputs. Check those entries and their
+    // targets before cleanup, including on --skipQuant. In other modes
+    // -i is inert.
+    let index_inputs = match source {
+        RadSource::Reads { map, .. } => salmon_index::index_artifacts(&map.index_dir),
+        _ => Vec::new(),
+    };
     let inputs = args
         .mates1
         .iter()
@@ -1784,7 +1814,8 @@ fn check_table_paths(args: &QuantArgs, source: &RadSource) -> Result<()> {
         .chain(&args.annotation)
         .chain(&args.genome)
         .chain(&args.gene_map)
-        .chain(&args.thread_policy);
+        .chain(&args.thread_policy)
+        .chain(&index_inputs);
     let reads = matches!(source, RadSource::Reads { .. });
     let replicates = !args.skip_quant && (args.num_bootstraps > 0 || args.num_gibbs_samples > 0);
     let mut owned_dirs = ["aux_info", "logs", "libParams"]
@@ -1807,6 +1838,24 @@ fn check_table_paths(args: &QuantArgs, source: &RadSource) -> Result<()> {
     if reads {
         for path in args.write_mappings.iter().chain(&args.write_bam) {
             let name = entry(path)?;
+            // SAM/BAM publishes before the RAD is closed. Its final rename
+            // must never replace the RAD's still-open staging file.
+            if let Some(rad) = &args.write_rad {
+                let preferred = salmon_core::rad_partial_path(&entry(rad)?);
+                if name.parent() == preferred.parent()
+                    && name
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .starts_with(preferred.as_os_str().as_encoded_bytes())
+                {
+                    anyhow::ensure!(
+                        !salmon_core::staging_paths(&preferred).any(|p| p == name),
+                        "{} conflicts with a RAD staging path for {}",
+                        path.display(),
+                        rad.display()
+                    );
+                }
+            }
             if name.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
                 let target = name
                     .metadata()
@@ -1837,14 +1886,10 @@ fn check_table_paths(args: &QuantArgs, source: &RadSource) -> Result<()> {
                 .map(|p| (p, reads)),
         );
     for (path, writes) in side.chain(inputs.map(|p| (p, false))) {
-        let name = entry(path)?;
-        let real = name.canonicalize().ok();
-        for (table, other, resolved) in &targets {
+        let names = file_names(path)?;
+        for (table, other) in &targets {
             anyhow::ensure!(
-                name != *other
-                    && real.as_ref() != Some(other)
-                    && resolved.as_ref() != Some(&name)
-                    && !(real.is_some() && real == *resolved),
+                !names.iter().any(|name| other.contains(name)),
                 "{} conflicts with the output {} {}. Choose a different path or output directory.",
                 path.display(),
                 if table.extension().is_some_and(|x| x == "sf") {
@@ -1860,7 +1905,7 @@ fn check_table_paths(args: &QuantArgs, source: &RadSource) -> Result<()> {
                 p.starts_with(other) || resolved.as_ref().is_some_and(|r| p.starts_with(r))
             };
             anyhow::ensure!(
-                !inside(&name) && !real.as_ref().is_some_and(inside),
+                !names.iter().any(inside),
                 "{} is inside {}, which salmon fills with its own output files. Choose a \
                  different path or output directory.",
                 path.display(),
@@ -1868,7 +1913,7 @@ fn check_table_paths(args: &QuantArgs, source: &RadSource) -> Result<()> {
             );
         }
         if writes {
-            targets.push((path, name, real));
+            targets.push((path, names));
         }
     }
     Ok(())

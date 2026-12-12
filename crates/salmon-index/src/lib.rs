@@ -69,6 +69,33 @@ const REFSEQ_STAGED_FILE: &str = "refseq.bin.partial";
 /// Per-reference offsets into `REFSEQ_FILE` (`num_refs + 1` entries).
 const REFSEQ_OFFSETS_FILE: &str = "refseq_offsets.json";
 
+/// Files belonging to a reads index. Include optional components so an
+/// output cannot create a spurious index artifact. Other files alongside
+/// the index (e.g. a sample report) remain available to the user.
+#[doc(hidden)]
+pub fn index_artifacts(dir: &Path) -> Vec<PathBuf> {
+    use piscem_rs::index::paths::{
+        IndexPaths, BUILD_ARTIFACT_EXTENSIONS, POISON_ARTIFACT_EXTENSIONS, SIGS_EXT,
+    };
+    let paths = IndexPaths::new(&dir.join(INDEX_PREFIX));
+    [
+        INFO_FILE,
+        REFSEQ_FILE,
+        REFSEQ_OFFSETS_FILE,
+        "duplicate_clusters.tsv",
+    ]
+    .into_iter()
+    .map(|name| dir.join(name))
+    .chain(
+        BUILD_ARTIFACT_EXTENSIONS
+            .iter()
+            .chain(POISON_ARTIFACT_EXTENSIONS)
+            .chain([&SIGS_EXT])
+            .map(|ext| paths.file(ext)),
+    )
+    .collect()
+}
+
 /// On-disk salmon index *format* version written into `info.json` by this build.
 /// Distinct from `salmon_version` (the software release string): this is bumped
 /// only when a change to the index layout or its semantics makes a previously
