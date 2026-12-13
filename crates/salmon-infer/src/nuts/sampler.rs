@@ -33,6 +33,9 @@ use crate::uncertainty::{block_rng, multinomial_into};
 
 /// Fixed-point iterations of the mode search.
 const MODE_ITERS: usize = 100;
+/// Further restarted inertial EM passes for a component whose centre has not
+/// settled after `MODE_ITERS` (see [`find_mode`]).
+const CENTRE_REFINE: usize = 300;
 /// Laplace-correlation threshold for joining two transcripts into a block.
 const BLOCK_TAU: f64 = 0.05;
 /// Largest block (dense metric cost is cubic in this once, quadratic per step).
@@ -305,7 +308,7 @@ pub(crate) fn run_component(
     stats: &mut NutsStats,
 ) -> Vec<f64> {
     let k = c.k();
-    let theta0 = find_mode(c, MODE_ITERS);
+    let (theta0, _) = find_mode(c, MODE_ITERS, CENTRE_REFINE);
     let part = partition(c, &theta0, BLOCK_TAU, BLOCK_MAX);
     let mut blocks = build_blocks(c, &part);
     drop(part);

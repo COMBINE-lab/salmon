@@ -801,3 +801,84 @@ fn checked_dispatch_keeps_single_transcript_classes_without_weight() {
         }
     }
 }
+
+/// Six identical siblings sharing 100,000 fragments, one with 2,000 unique
+/// ones: the posterior is a Gamma total times Dirichlet(shapes) fractions, so
+/// each weak sibling's mean and SD are known. Returns the error of the mean
+/// of the FIRST 30 draws from the ordinary start (averaged over seeds and the
+/// five weak siblings) in posterior SD, and its Monte Carlo standard error.
+fn family_first_30_error(prior: f64, seeds: u64) -> (f64, f64) {
+    let (n, uniq) = (100_000u64, 2_000u64);
+    let classes = vec![
+        ((0..6u32).collect::<Vec<_>>(), vec![1.0; 6], n),
+        (vec![2], vec![1.0], uniq),
+    ];
+    let eff = vec![1000.0; 6];
+    let p = packed(&classes, 6);
+    let pri = vec![prior; 6];
+    let s_all = 6.0 * prior + uniq as f64;
+    let total = s_all + n as f64;
+    let mean = total * prior / s_all;
+    let sd = (total * (total + 1.0) * prior * (prior + 1.0) / (s_all * (s_all + 1.0))
+        - mean * mean)
+        .sqrt();
+    let errs: Vec<f64> = (0..seeds)
+        .map(|r| {
+            let (d, _) = nuts_draws(&p, &eff, &pri, 30, 1, 1200 + r);
+            let m: f64 = d
+                .iter()
+                .map(|x| x[0] + x[1] + x[3] + x[4] + x[5])
+                .sum::<f64>()
+                / (30.0 * 5.0);
+            (m - mean) / sd
+        })
+        .collect();
+    let m = errs.iter().sum::<f64>() / seeds as f64;
+    let se =
+        (errs.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (seeds as f64 - 1.0) / seeds as f64)
+            .sqrt();
+    (m, se)
+}
+
+/// With 100 plain fixed-point passes the centre of the family above is far
+/// from the mode (about 2,360 against 25.5 at prior 0.5), and the first 30
+/// draws were off by +4.6 SD at prior 0.5 and +1.2 SD at prior 1. The refined
+/// centre removes that.
+#[test]
+fn family_first_30_draws_start_near_the_posterior() {
+    let _g = lock();
+    for prior in [0.5, 1.0] {
+        let (m, se) = family_first_30_error(prior, 48);
+        assert!(
+            m.abs() < 0.1 + 4.0 * se,
+            "prior {prior}: first-30 error {m:.3} SD (SE {se:.3})"
+        );
+    }
+}
+
+#[test]
+fn refined_centre_fixes_slow_modes_and_keeps_settled_components() {
+    use super::model::{find_mode, Layout};
+    for u in [0, 2000] {
+        let p = packed(
+            &[
+                (vec![0, 1], vec![1.0, 1.0], 100_000),
+                (vec![0], vec![1.0], u),
+            ],
+            2,
+        );
+        let c = Layout::new(&p).build(&p, &[1000.0; 2], &[0.5; 2], 0);
+        let plain = find_mode(&c, 100, 0);
+        let refined = find_mode(&c, 100, 300);
+        if u == 0 {
+            // symmetric: the plain centre is already the mode
+            assert_eq!(refined, plain);
+        } else {
+            let exact = 0.5 * 102001.0 / 2001.0;
+            assert!((refined.0[1] - exact).abs() < 1.0, "{refined:?}");
+            assert!((plain.0[1] - exact).abs() > 100.0, "{plain:?}");
+            assert!(refined.1 > plain.1);
+            assert!(refined.0[0] >= c.shape[0] && refined.0[1] >= c.shape[1]);
+        }
+    }
+}

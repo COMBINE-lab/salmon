@@ -295,7 +295,20 @@ pub(crate) fn class_denoms_into(c: &Comp, theta: &[f64], d: &mut [f64]) {
 /// the metric; the sampler is exact for any centre, so a cap on the iterations
 /// costs efficiency, never correctness. Every entry is at least `shape ≥` the
 /// minimum prior, so the mode is strictly positive.
-pub(crate) fn find_mode(c: &Comp, max_iter: usize) -> Vec<f64> {
+///
+/// After `max_iter` passes, a component that still has material drift (some
+/// `|g_i| > 0.05 √shape_i`, `g` the fixed-point residual) is refined by up to
+/// `refine` further passes of restarted inertial EM. Near the fixed point the
+/// EM map's linearisation is similar to `I − D^{-1/2} G D^{-1/2}` (`D =
+/// diag(ν)`), whose eigenvalues lie in [0, 1); a nearly redundant family has
+/// one close to 1, so plain EM makes tiny steps while many fragments remain on
+/// the wrong transcript, and the first draws inherit that error. Momentum
+/// accelerates those directions. Each batch of at most 100 passes is accepted
+/// only if it strictly improves the log-coordinate objective
+/// `F = Σ (shape log ν − ν) + Σ_c n_c log d_c`, and iterates are projected onto
+/// `ν ≥ shape`. A settled component keeps the plain fixed-point centre exactly.
+/// Returns the centre and the number of passes run.
+pub(crate) fn find_mode(c: &Comp, max_iter: usize, refine: usize) -> (Vec<f64>, usize) {
     const NCH: usize = 16;
     const BIG_K: usize = 50_000;
     let k = c.k();
@@ -325,9 +338,8 @@ pub(crate) fn find_mode(c: &Comp, max_iter: usize) -> Vec<f64> {
     } else {
         Vec::new()
     };
-    for _ in 0..max_iter {
+    let mut rates = |th: &[f64], r: &mut [f64]| {
         if big {
-            let th: &[f64] = &theta;
             parts.par_iter_mut().enumerate().for_each(|(ch, rr)| {
                 rr.iter_mut().for_each(|v| *v = 0.0);
                 accumulate(th, rr, ch * ncl / NCH, (ch + 1) * ncl / NCH);
@@ -340,8 +352,13 @@ pub(crate) fn find_mode(c: &Comp, max_iter: usize) -> Vec<f64> {
             }
         } else {
             r.iter_mut().for_each(|v| *v = 0.0);
-            accumulate(&theta, &mut r, 0, ncl);
+            accumulate(th, r, 0, ncl);
         }
+    };
+    let mut steps = 0;
+    for _ in 0..max_iter {
+        rates(&theta, &mut r);
+        steps += 1;
         let mut maxrel: f64 = 0.0;
         for i in 0..k {
             let new = c.shape[i] + theta[i] * r[i];
@@ -354,7 +371,104 @@ pub(crate) fn find_mode(c: &Comp, max_iter: usize) -> Vec<f64> {
             break;
         }
     }
-    theta
+    if refine == 0 {
+        return (theta, steps);
+    }
+    // A screen, not a convergence certificate: G ≥ diag(shape), so √shape is
+    // a conservative scale for each coordinate's residual.
+    let mut left = refine;
+    let (mut g, mut best) = mode_residual(c, &theta);
+    while left > 0
+        && g.iter()
+            .zip(&c.shape)
+            .any(|(&v, &s)| v * v > 0.05 * 0.05 * s)
+    {
+        let mut y = theta.clone();
+        let mut prev = theta.clone();
+        let batch = left.min(100);
+        for j in 0..batch {
+            rates(&y, &mut r);
+            let momentum = j as f64 / (j + 3) as f64;
+            for i in 0..k {
+                let next = c.shape[i] + y[i] * r[i];
+                y[i] = (next + momentum * (next - prev[i])).max(c.shape[i]);
+                prev[i] = next;
+            }
+        }
+        steps += batch;
+        left -= batch;
+        let (next_g, f) = mode_residual(c, &prev);
+        if !f.is_finite() || f <= best {
+            break;
+        }
+        best = f;
+        g = next_g;
+        theta = prev;
+    }
+    (theta, steps)
+}
+
+/// One pass over a component's classes accumulating `width` values, in a
+/// fixed number of class chunks merged in order for large components, so the
+/// result does not depend on the thread count.
+fn class_pass(c: &Comp, width: usize, f: &(dyn Fn(usize, &mut [f64]) + Sync)) -> Vec<f64> {
+    const NCH: usize = 16;
+    let ncl = c.ncls();
+    if c.nnz() < 1 << 16 {
+        let mut out = vec![0.0; width];
+        for ci in 0..ncl {
+            f(ci, &mut out);
+        }
+        return out;
+    }
+    let parts: Vec<Vec<f64>> = (0..NCH)
+        .into_par_iter()
+        .map(|ch| {
+            let mut out = vec![0.0; width];
+            for ci in ch * ncl / NCH..(ch + 1) * ncl / NCH {
+                f(ci, &mut out);
+            }
+            out
+        })
+        .collect();
+    let mut out = vec![0.0; width];
+    for part in &parts {
+        for (a, b) in out.iter_mut().zip(part) {
+            *a += b;
+        }
+    }
+    out
+}
+
+/// The fixed-point residual `g = shape + Σ_c n_c p_c − ν` and the
+/// log-coordinate objective `F` at `theta`.
+fn mode_residual(c: &Comp, theta: &[f64]) -> (Vec<f64>, f64) {
+    let k = c.k();
+    let acc = class_pass(c, 2 * k + 1, &|ci, out| {
+        let (s, e) = c.span(ci);
+        let mut d = 0.0;
+        for j in s..e {
+            d += theta[c.labels[j] as usize] * c.aw[j];
+        }
+        if d <= 0.0 {
+            return;
+        }
+        let n = c.n[ci];
+        for j in s..e {
+            let l = c.labels[j] as usize;
+            let p = theta[l] * c.aw[j] / d;
+            out[l] += n * p;
+            out[k + l] += n * p * p;
+        }
+        out[2 * k] += n * d.ln();
+    });
+    let mut f = acc[2 * k];
+    let mut g = vec![0.0; k];
+    for i in 0..k {
+        g[i] = c.shape[i] + acc[i] - theta[i];
+        f += c.shape[i] * theta[i].ln() - theta[i];
+    }
+    (g, f)
 }
 
 /// Diagonal of the Gauss–Newton precision in `log ν` at `theta`:
