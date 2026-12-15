@@ -202,6 +202,10 @@ impl Layout {
         let mut labels = Vec::with_capacity(nnz);
         let mut aw = Vec::with_capacity(nnz);
         let mut n = Vec::with_capacity(classes.len());
+        // Repeated incidences of one transcript form a single coefficient.
+        // Sum before squaring in the sparse curvature and proposal code.
+        // Store the last position per member and keep first-occurrence order.
+        let mut last = vec![usize::MAX; txps.len()];
         starts.push(0usize);
         for &ci in classes {
             let ci = ci as usize;
@@ -211,10 +215,32 @@ impl Layout {
             // Gibbs splits a class uniformly when its weighted mass vanishes;
             // the same convention here keeps the class's posterior term finite.
             let uniform = ws.iter().sum::<f64>() <= MIN_EQ_CLASS_WEIGHT;
+            // Row weights are defined up to a common multiplier. Leave room
+            // for n/d and squared ratios while preserving ordinary rows.
+            let largest = ws.iter().copied().fold(0.0_f64, f64::max);
+            let scale = if !uniform && !(1e-150..=1e150).contains(&largest) {
+                largest
+            } else {
+                1.0
+            };
+            let first = labels.len();
             for (&t, &w) in p.labels[s..e].iter().zip(ws) {
-                let w = if uniform { 1.0 } else { w };
-                labels.push(self.local[t as usize]);
-                aw.push(w / (BETA + eff_lens[t as usize].max(0.0)));
+                let w = if uniform { 1.0 } else { w / scale };
+                let id = self.local[t as usize];
+                {
+                    let slot = &mut last[id as usize];
+                    if *slot != usize::MAX && *slot >= first {
+                        aw[*slot] += w;
+                        continue;
+                    }
+                    *slot = labels.len();
+                }
+                labels.push(id);
+                aw.push(w);
+            }
+            for j in first..labels.len() {
+                let t = txps[labels[j] as usize] as usize;
+                aw[j] /= BETA + eff_lens[t].max(0.0);
             }
             starts.push(labels.len());
             n.push(p.counts[ci] as f64);
@@ -607,6 +633,74 @@ pub(crate) fn partition(c: &Comp, theta: &[f64], tau: f64, maxblock: usize) -> V
         if ra != rb && size[ra as usize] + size[rb as usize] <= maxblock {
             par[rb as usize] = ra;
             size[ra as usize] += size[rb as usize];
+        }
+    }
+    // For a sparse singleton the centre can be almost zero. In that case
+    // even an almost identical carrier can fail the per-class cut above.
+    // Estimate its strongest neighbour by accumulating, for each class,
+    // just the contribution from the member with the largest share.
+    if c.shape.iter().any(|&v| (0.05..0.5).contains(&v)) {
+        let eligible: Vec<_> = (0..k)
+            .map(|i| {
+                size[find(&mut par, i as u32) as usize] == 1
+                    && (0.05..0.5).contains(&c.shape[i])
+                    && theta[i] >= 2. * c.shape[i]
+            })
+            .collect();
+        let mut edges = vec![Vec::new(); k];
+        for ci in 0..ncl {
+            let (s, e) = c.span(ci);
+            let mut d = 0.;
+            let (mut j, mut best) = (0, 0.);
+            for a in s..e {
+                let l = c.labels[a] as usize;
+                let x = theta[l] * c.aw[a];
+                d += x;
+                if x > best {
+                    best = x;
+                    j = l;
+                }
+            }
+            if d <= 0. {
+                continue;
+            }
+            for a in s..e {
+                let i = c.labels[a] as usize;
+                if eligible[i] && i != j && c.aw[a] > 0.0 {
+                    edges[i].push((j, c.n[ci] * (c.aw[a] / d) * (best / d)));
+                }
+            }
+        }
+        for (i, cs) in edges.iter_mut().enumerate() {
+            if cs.is_empty() {
+                continue;
+            }
+            cs.sort_unstable_by_key(|a| a.0);
+            let (mut key, mut val) = (cs[0].0, 0.);
+            let (mut j, mut best) = (0, 0.);
+            for &(idx, x) in cs.iter() {
+                if idx != key {
+                    key = idx;
+                    val = 0.;
+                }
+                val += x;
+                if val > best {
+                    best = val;
+                    j = idx;
+                }
+            }
+            let s = c.shape[i];
+            // A high partner share, or appreciable curvature on one
+            // Gamma scale, is enough to try a joint block.
+            if best == 0.0 || (best < 0.8 && gd[i] - s < 0.05 * s * s) {
+                continue;
+            }
+            let a = find(&mut par, i as u32) as usize;
+            let b = find(&mut par, j as u32) as usize;
+            if a != b && size[a] + size[b] <= maxblock {
+                par[a] = b as u32;
+                size[b] += size[a];
+            }
         }
     }
     let mut bid = vec![u32::MAX; k];

@@ -210,7 +210,7 @@ pub enum PosteriorSampler {
     #[default]
     Gibbs,
     /// Blocked NUTS-within-Gibbs ([`crate::nuts::nuts_sample`]); needs a
-    /// per-transcript prior of at least [`crate::nuts::NUTS_MIN_PRIOR`].
+    /// prior in the continuous range or an explicit sparse flat prior.
     Nuts,
 }
 
@@ -252,7 +252,8 @@ impl PosteriorSampler {
         lengths
     }
 
-    /// The smallest per-transcript prior this engine supports (0 = any).
+    /// Smallest prior that may vary by transcript (0 = any). A flat
+    /// per-transcript prior may go lower: see `check_sampler_prior`.
     pub fn min_prior(self) -> f64 {
         match self {
             Self::Gibbs => 0.0,
@@ -299,7 +300,7 @@ pub struct SamplerPriorError {
     pub source: GibbsPriorSource,
     /// the smallest per-transcript prior the configuration can give
     pub min_prior: f64,
-    /// the smallest the engine supports
+    /// the smallest prior the engine supports for this kind of prior
     pub required: f64,
 }
 
@@ -307,7 +308,8 @@ impl std::fmt::Display for SamplerPriorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let why = "Under a prior that sparse, a transcript without unique fragments has most \
                    of its posterior mass piled against zero, where Hamiltonian Monte Carlo \
-                   cannot sample it faithfully.";
+                   can be unreliable. NUTS accepts a flat per-transcript prior of at least 0.05, \
+                   or a prior that varies by transcript if every transcript gets at least 0.5.";
         let s = self.sampler;
         let req = self.required;
         match self.source {
@@ -344,8 +346,8 @@ impl std::fmt::Display for SamplerPriorError {
             GibbsPriorSource::Explicit => write!(
                 f,
                 "--posteriorSampler {s} cannot be used with --gibbsPrior {}: {s} supports \
-                 per-transcript priors of at least {req}. {why} Use --gibbsPrior {req} or more, \
-                 or the default sampler (--posteriorSampler gibbs, or omit the flag), which \
+                 flat per-transcript priors of at least {req}. {why} Use --gibbsPrior {req} or \
+                 more, or the default sampler (--posteriorSampler gibbs, or omit the flag), which \
                  samples any positive prior.",
                 self.min_prior
             ),
@@ -471,10 +473,14 @@ impl GibbsOptions {
 
     /// Whether the chosen engine can sample this configuration's prior:
     /// `Err` (with the explanation to show the user) when some transcript
-    /// could get a prior below [`PosteriorSampler::min_prior`]. Reads only the
+    /// could get an unsupported prior below [`PosteriorSampler::min_prior`]. Reads only the
     /// resolved prior, so every way of setting it is covered.
     pub fn check_sampler_prior(&self) -> Result<(), SamplerPriorError> {
-        let required = self.sampler.min_prior();
+        let required = if self.sampler == PosteriorSampler::Nuts && self.per_transcript_prior {
+            crate::nuts::NUTS_SPARSE_MIN_PRIOR
+        } else {
+            self.sampler.min_prior()
+        };
         let min_prior = self.min_transcript_prior();
         if min_prior >= required {
             Ok(())
@@ -651,6 +657,13 @@ pub fn try_posterior_sample(
             ));
         }
         if active[t] {
+            // Leave at least 50 decimal orders of headroom after the
+            // 1e-150 row rescaling threshold, even for synthetic exposures.
+            if opts.sampler == PosteriorSampler::Nuts && len > 1e100 {
+                return Err(format!(
+                    "effective length too large for NUTS at transcript {t}: {len:e}"
+                ));
+            }
             let a = if opts.per_transcript_prior {
                 opts.prior
             } else {

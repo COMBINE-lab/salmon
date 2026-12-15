@@ -24,8 +24,7 @@ fn stderr(o: &std::process::Output) -> String {
 }
 
 /// Paired fragments placed equally well on two transcripts, plus unique
-/// anchors for each: one tightly coupled two-transcript component (a NUTS
-/// block).
+/// anchors for each. Equal adjusted columns allow an exact Dirichlet split.
 fn contested_sam(dir: &Path) -> PathBuf {
     let path = dir.join("contested.sam");
     let mut s =
@@ -110,9 +109,9 @@ fn unsupported_priors_are_refused_before_any_work() {
     let cases: [(&[&str], &[&str]); 4] = [
         (
             &["--useEM"],
-            &["--useEM", "0.001", "at least 0.5", "piled against zero"],
+            &["--useEM", "0.001", "at least 0.05", "piled against zero"],
         ),
-        (&["--meta"], &["--meta", "0.001", "at least 0.5"]),
+        (&["--meta"], &["--meta", "0.001", "at least 0.05"]),
         (
             &["--perNucleotidePrior"],
             &[
@@ -197,7 +196,10 @@ fn nuts_runs_on_alignment_and_rad_input() {
     assert_eq!(ps["num_samples"], 12);
     assert_eq!(ps["min_transcript_prior"], 1.0);
     let n = &ps["nuts"];
-    assert!(n["transitions"].as_u64().unwrap() > 0, "{n}");
+    assert_eq!(n["collapsed_columns"], 1, "{n}");
+    assert_eq!(n["dirichlet_components"], 1);
+    assert_eq!(n["transitions"], 0);
+    assert_eq!(n["warmup_sweeps"], 0);
     assert!(n["divergences"].as_u64().unwrap() <= n["transitions"].as_u64().unwrap());
     assert!(n["max_tree_depth_hits"].is_u64());
 
@@ -215,13 +217,13 @@ fn nuts_runs_on_alignment_and_rad_input() {
         assert!((tot - 240.0).abs() < 1e-6, "{tot}");
     }
 
-    // an explicit thinning factor is honoured
+    // Exact independent draws have no intervening transitions to thin.
     let o_thin = dir.path().join("thin");
     let mut thin: Vec<&str> = nuts.to_vec();
     thin.extend(["--thinningFactor", "3"]);
     run(&thin, "2", &o_thin);
     assert_eq!(meta(&o_thin)["posterior_sampler"]["thinning_factor"], 3);
-    assert_ne!(replicates(&o_thin), replicates(&o1));
+    assert_eq!(replicate_values(&o_thin), vals);
 
     // --rad: the RAD written above, requantified with NUTS
     let o_rad = dir.path().join("rad");
@@ -232,6 +234,38 @@ fn nuts_runs_on_alignment_and_rad_input() {
     assert!(o.status.success(), "{}", stderr(&o));
     assert_eq!(meta(&o_rad)["posterior_sampler"]["engine"], "nuts");
     assert_eq!(replicate_values(&o_rad).len(), 12 * rows);
+    assert_eq!(
+        meta(&o_rad)["posterior_sampler"]["nuts"]["collapsed_columns"],
+        1
+    );
+
+    // A second ambiguous class linking B and C breaks the symmetry of
+    // A and B. Check real transitions and thinning on this component.
+    let first = std::fs::read_to_string(&sam).unwrap();
+    let mut linked = first.replace(
+        "@SQ\tSN:txB\tLN:3000\n",
+        "@SQ\tSN:txB\tLN:3000\n@SQ\tSN:txC\tLN:3000\n",
+    );
+    for line in first
+        .lines()
+        .filter(|l| l.starts_with('m') || l.starts_with("utxB"))
+    {
+        linked.push('z');
+        linked.push_str(&line.replace("txB", "txC").replace("txA", "txB"));
+        linked.push('\n');
+    }
+    std::fs::write(&sam, linked).unwrap();
+    let (p1, p3) = (dir.path().join("linked1"), dir.path().join("linked3"));
+    run(&nuts, "2", &p1);
+    run(&thin, "2", &p3);
+    let (m1, m3) = (meta(&p1), meta(&p3));
+    let n1 = &m1["posterior_sampler"]["nuts"];
+    let n3 = &m3["posterior_sampler"]["nuts"];
+    let transitions = n1["transitions"].as_u64().unwrap();
+    assert!(transitions > 0, "{n1}");
+    assert_eq!(n3["transitions"], 3 * transitions);
+    assert_eq!(m3["posterior_sampler"]["thinning_factor"], 3);
+    assert_ne!(replicate_values(&p1), replicate_values(&p3));
 }
 
 /// The default engine is Gibbs with thinning 16, and says so; `gibbs` spelled

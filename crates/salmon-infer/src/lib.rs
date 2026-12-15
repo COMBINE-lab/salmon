@@ -40,7 +40,7 @@ mod packed;
 pub mod uncertainty;
 
 pub use components::ComponentSummary;
-pub use nuts::{nuts_sample, NutsStats, NUTS_MIN_PRIOR};
+pub use nuts::{nuts_sample, NutsStats, NUTS_MIN_PRIOR, NUTS_SPARSE_MIN_PRIOR};
 pub use packed::{PackedEqClasses, PosteriorMethod};
 pub use uncertainty::{
     ambiguity_counts, bootstrap, gibbs_sample, posterior_sample, try_posterior_sample,

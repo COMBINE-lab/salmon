@@ -48,11 +48,6 @@ fn pool_put(v: Vec<f64>) {
 struct Pv(Vec<f64>);
 
 impl Pv {
-    fn zeros(k: usize) -> Pv {
-        let mut v = pool_take(k);
-        v.iter_mut().for_each(|x| *x = 0.0);
-        Pv(v)
-    }
     /// unspecified contents; must be fully written before it is read
     fn scratch(k: usize) -> Pv {
         Pv(pool_take(k))
@@ -115,21 +110,19 @@ impl Pt {
         self.g.copy_from_slice(&o.g);
         self.lp = o.lp;
     }
-    fn clone_pt(&self) -> Pt {
-        let (mut z, mut r, mut g) = (
-            pool_take(self.z.len()),
-            pool_take(self.r.len()),
-            pool_take(self.g.len()),
-        );
-        z.copy_from_slice(&self.z);
-        r.copy_from_slice(&self.r);
-        g.copy_from_slice(&self.g);
+    /// A successful tree build writes all fields before the point is read.
+    fn scratch(k: usize) -> Pt {
         Pt {
-            z,
-            r,
-            g,
-            lp: self.lp,
+            z: pool_take(k),
+            r: pool_take(k),
+            g: pool_take(k),
+            lp: 0.,
         }
+    }
+    fn clone_pt(&self) -> Pt {
+        let mut pt = Pt::scratch(self.z.len());
+        pt.copy_from(self);
+        pt
     }
 }
 
@@ -146,7 +139,8 @@ fn lse(a: f64, b: f64) -> f64 {
         return a;
     }
     let m = a.max(b);
-    m + ((a - m).exp() + (b - m).exp()).ln()
+    // The other exponential is exactly exp(0) for finite log weights.
+    m + (1.0 + (a.min(b) - m).exp()).ln()
 }
 
 /// Nesterov dual averaging of the log step size toward a target acceptance
@@ -254,31 +248,33 @@ impl Nuts {
             if h - h0 > DIVERGENCE_ENERGY {
                 self.divergent = true;
             }
-            *lsw = lse(*lsw, h0 - h);
+            *lsw = h0 - h;
             self.sum_metro += if h0 - h > 0.0 { 1.0 } else { (h0 - h).exp() };
             prop.copy_from(s);
             // ρ sums the momenta of the trajectory's points (the initial
             // point's included, see `transition`), as in Stan: a function of
             // the set of points alone, which keeps the U-turn criterion
             // symmetric under the choice of starting point
-            for i in 0..k {
-                rho[i] += s.r[i];
-            }
+            rho.copy_from_slice(&s.r);
             p_beg.copy_from_slice(&s.r);
             p_end.copy_from_slice(&s.r);
             return !self.divergent;
         }
         let mut lsw_init = f64::NEG_INFINITY;
-        let mut rho_init = Pv::zeros(k);
-        let mut p_init_end = Pv::scratch(k);
+        // A subtree writes its momentum sum and endpoints. Reuse the two
+        // child sums for the extended U-turn checks after combining them.
+        let mut scratch = Pv::scratch(4 * k);
+        let (rho_init, rest) = scratch.split_at_mut(k);
+        let (p_init_end, rest) = rest.split_at_mut(k);
+        let (rho_final, p_final_beg) = rest.split_at_mut(k);
         if !self.build(
             tgt,
             depth - 1,
             s,
             prop,
             p_beg,
-            &mut p_init_end,
-            &mut rho_init,
+            p_init_end,
+            rho_init,
             h0,
             sign,
             &mut lsw_init,
@@ -286,18 +282,16 @@ impl Nuts {
         ) {
             return false;
         }
-        let mut prop_final = s.clone_pt();
+        let mut prop_final = Pt::scratch(k);
         let mut lsw_final = f64::NEG_INFINITY;
-        let mut rho_final = Pv::zeros(k);
-        let mut p_final_beg = Pv::scratch(k);
         if !self.build(
             tgt,
             depth - 1,
             s,
             &mut prop_final,
-            &mut p_final_beg,
+            p_final_beg,
             p_end,
-            &mut rho_final,
+            rho_final,
             h0,
             sign,
             &mut lsw_final,
@@ -306,26 +300,21 @@ impl Nuts {
             return false;
         }
         let lsw_sub = lse(lsw_init, lsw_final);
-        *lsw = lse(*lsw, lsw_sub);
+        *lsw = lsw_sub;
         if lsw_final > lsw_sub || unif(rng) < (lsw_final - lsw_sub).exp() {
-            prop.copy_from(&prop_final);
+            std::mem::swap(prop, &mut prop_final);
         }
-        let mut rho_sub = Pv::scratch(k);
         for i in 0..k {
-            rho_sub[i] = rho_init[i] + rho_final[i];
-            rho[i] += rho_sub[i];
+            rho[i] = rho_init[i] + rho_final[i];
+            rho_init[i] += p_final_beg[i];
+            rho_final[i] += p_init_end[i];
         }
-        let mut persist = dot(p_beg, &rho_sub) > 0.0 && dot(p_end, &rho_sub) > 0.0;
-        let mut ext = Pv::scratch(k);
-        for i in 0..k {
-            ext[i] = rho_init[i] + p_final_beg[i];
-        }
-        persist &= dot(p_beg, &ext) > 0.0 && dot(&p_final_beg, &ext) > 0.0;
-        for i in 0..k {
-            ext[i] = rho_final[i] + p_init_end[i];
-        }
-        persist &= dot(&p_init_end, &ext) > 0.0 && dot(p_end, &ext) > 0.0;
-        persist
+        dot(p_beg, rho) > 0.0
+            && dot(p_end, rho) > 0.0
+            && dot(p_beg, rho_init) > 0.0
+            && dot(p_final_beg, rho_init) > 0.0
+            && dot(p_init_end, rho_final) > 0.0
+            && dot(p_end, rho_final) > 0.0
     }
 
     /// One NUTS transition; `cur` (z, g, lp) is updated in place. Returns the
@@ -340,8 +329,7 @@ impl Nuts {
         let h0 = -cur.lp + 0.5 * dot(&cur.r, &cur.r);
         let mut fwd = cur.clone_pt();
         let mut bck = cur.clone_pt();
-        let mut sample = cur.clone_pt();
-        let mut prop = cur.clone_pt();
+        let mut prop = Pt::scratch(k);
         let mut p_fwd_fwd = Pv::of(&cur.r);
         let mut p_fwd_bck = Pv::of(&cur.r);
         let mut p_bck_fwd = Pv::of(&cur.r);
@@ -353,9 +341,9 @@ impl Nuts {
         self.sum_metro = 0.0;
         self.divergent = false;
         let mut depth = 0;
+        let mut rho_fwd = Pv::scratch(k);
+        let mut rho_bck = Pv::scratch(k);
         while depth < self.max_depth {
-            let mut rho_fwd = Pv::zeros(k);
-            let mut rho_bck = Pv::zeros(k);
             let mut lsw_sub = f64::NEG_INFINITY;
             let valid = if unif(rng) > 0.5 {
                 rho_bck.copy_from_slice(&rho);
@@ -395,27 +383,24 @@ impl Nuts {
             }
             depth += 1;
             if lsw_sub > lsw || unif(rng) < (lsw_sub - lsw).exp() {
-                sample.copy_from(&prop);
+                cur.copy_from(&prop);
             }
             lsw = lse(lsw, lsw_sub);
             for i in 0..k {
                 rho[i] = rho_bck[i] + rho_fwd[i];
+                rho_bck[i] += p_fwd_bck[i];
+                rho_fwd[i] += p_bck_fwd[i];
             }
-            let mut persist = dot(&p_bck_bck, &rho) > 0.0 && dot(&p_fwd_fwd, &rho) > 0.0;
-            let mut ext = Pv::scratch(k);
-            for i in 0..k {
-                ext[i] = rho_bck[i] + p_fwd_bck[i];
-            }
-            persist &= dot(&p_bck_bck, &ext) > 0.0 && dot(&p_fwd_bck, &ext) > 0.0;
-            for i in 0..k {
-                ext[i] = rho_fwd[i] + p_bck_fwd[i];
-            }
-            persist &= dot(&p_bck_fwd, &ext) > 0.0 && dot(&p_fwd_fwd, &ext) > 0.0;
+            let persist = dot(&p_bck_bck, &rho) > 0.0
+                && dot(&p_fwd_fwd, &rho) > 0.0
+                && dot(&p_bck_bck, &rho_bck) > 0.0
+                && dot(&p_fwd_bck, &rho_bck) > 0.0
+                && dot(&p_bck_fwd, &rho_fwd) > 0.0
+                && dot(&p_fwd_fwd, &rho_fwd) > 0.0;
             if !persist {
                 break;
             }
         }
-        cur.copy_from(&sample);
         (self.sum_metro / self.n_leap.max(1) as f64, depth)
     }
 }

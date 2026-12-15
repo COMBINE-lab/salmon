@@ -206,9 +206,10 @@ impl From<EmAccelArg> for EmAccel {
 enum PosteriorSamplerArg {
     /// salmon's data-augmentation Gibbs sampler (the default).
     Gibbs,
-    /// Blocked No-U-Turn (Hamiltonian Monte Carlo) sampler: the same posterior,
-    /// mixing that Gibbs cannot reach on highly expressed families of
-    /// near-identical isoforms. Needs a per-transcript prior of at least 0.5.
+    /// The blocked No-U-Turn sampler targets the same posterior and can
+    /// mix faster than Gibbs on highly expressed, near-identical isoforms.
+    /// A flat prior must be at least 0.05 per transcript. Length scaling
+    /// requires --vbPrior of at least 0.5. --gibbsPrior sets a flat prior.
     Nuts,
 }
 
@@ -799,8 +800,9 @@ struct QuantArgs {
     /// Select the engine for --numGibbsSamples. The default is `gibbs`.
     /// The blocked No-U-Turn sampler (`nuts`) can improve mixing for
     /// highly expressed families of near-identical isoforms. It requires
-    /// a per-transcript prior of at least 0.5. Under --useEM, --meta or a
-    /// smaller per-nucleotide base prior, pass --gibbsPrior 0.5 or higher.
+    /// a flat prior of at least 0.05 per transcript or a length-scaled
+    /// prior with --vbPrior of at least 0.5. An explicit --gibbsPrior
+    /// makes the sampling prior flat even with --perNucleotidePrior.
     /// Default --thinningFactor is 16 for gibbs and 1 for nuts.
     // Option-typed so passing it without --numGibbsSamples can be reported.
     #[arg(long = "posteriorSampler", value_enum)]
@@ -811,8 +813,8 @@ struct QuantArgs {
     /// --perNucleotidePrior, 0.001 per transcript with --useEM/--meta]. Changes
     /// only the samples, not the point estimate in quant.sf. Larger values
     /// spread more of each ambiguous fragment's mass onto transcripts with
-    /// little unique evidence; very small values let a transcript the sampler
-    /// sets to zero stay there. nuts needs 0.5 or more.
+    /// little unique evidence. With very small values, a transcript can
+    /// stay near zero for many draws. nuts accepts 0.05 and above.
     #[arg(long = "gibbsPrior", value_name = "F", value_parser = parse_positive_f64)]
     gibbs_prior: Option<f64>,
     /// Seed for the inference replicates (--numBootstraps, --numGibbsSamples).
@@ -3481,11 +3483,16 @@ mod tests {
         // --gibbsPrior replaces the derived prior for the check too: it lets nuts
         // run under plain EM or a per-nucleotide prior, and is itself held to
         // the floor (Gibbs samples any positive prior).
+        for a in ["0.05", "0.1", "0.15", "0.25", "0.4999"] {
+            assert!(nuts(&["--gibbsPrior", a]).is_ok());
+            assert!(nuts(&["--useEM", "--gibbsPrior", a]).is_ok());
+            assert!(nuts(&["--perNucleotidePrior", "--vbPrior", a]).is_err());
+        }
         assert!(nuts(&["--useEM", "--gibbsPrior", "0.5"]).is_ok());
         assert!(nuts(&["--perNucleotidePrior", "--gibbsPrior", "1.0"]).is_ok());
-        let e = nuts(&["--gibbsPrior", "0.1"]).unwrap_err();
-        assert!(e.to_string().contains("--gibbsPrior 0.1"), "{e}");
-        assert!(check(&["--numGibbsSamples", "10", "--useEM", "--gibbsPrior", "0.1"]).is_ok());
+        let e = nuts(&["--gibbsPrior", "0.04"]).unwrap_err();
+        assert!(e.to_string().contains("--gibbsPrior 0.04"), "{e}");
+        assert!(check(&["--numGibbsSamples", "10", "--useEM", "--gibbsPrior", "0.01"]).is_ok());
     }
 
     /// An explicit `--gibbsPrior` no sampler can represent is an argument

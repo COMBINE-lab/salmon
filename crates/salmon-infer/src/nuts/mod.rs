@@ -16,18 +16,20 @@
 //! This engine samples the **same posterior** (in coordinates where every
 //! transcript's rate is 1: `ν_t = (0.1 + effLen_t) μ_t`, class weights
 //! `w / (0.1 + effLen)`) with Hamiltonian Monte Carlo, which moves along
-//! correlated directions in one trajectory. Per connected component:
+//! correlated directions in one trajectory. Draw singletons and eligible
+//! simple components independently. Integrate identical columns exactly. For each remaining component,
 //!
-//! 1. find the mode in `log ν` (a fixed-point iteration);
-//! 2. group strongly coupled transcripts into blocks of at most 400 by their
-//!    Laplace-precision correlation, and colour the blocks so that blocks of
-//!    one colour share no class;
-//! 3. sweep: update every block conditional on the rest — one NUTS transition
-//!    in coordinates whitened by the block's dense Laplace precision, or, for a
-//!    weakly coupled singleton, its exact data-augmentation Gibbs update;
-//!    blocks of one colour in parallel. A few adaptation sweeps tune each
-//!    block's step size; after them every sweep (times the thinning factor) is
-//!    a recorded sample.
+//! 1. fit a centre in `log ν` coordinates,
+//! 2. group strongly coupled transcripts into blocks of at most 400 and
+//!    colour them so that blocks of one colour share no class,
+//! 3. update each block conditional on the rest. Coupled blocks use a
+//!    dense Laplace metric, in compressed log/linear coordinates when a
+//!    member is highly expressed; sparse blocks and blocks with a weakly
+//!    anchored pair use local diagonal scales instead. Some blocks use
+//!    exact or conditional Gibbs updates. Sparse blocks and weakly
+//!    anchored ordinary blocks also try Metropolis transfers. Sparse
+//!    components refresh allocations and abundances every sweep. Step
+//!    sizes adapt only during warmup. Thinning applies to subsequent sweeps.
 //!
 //! Every kernel leaves its block's conditional invariant, so the sweep is a
 //! valid MCMC kernel for the component's posterior. Each block owns its RNG
@@ -37,18 +39,18 @@
 //!
 //! # The prior floor
 //!
-//! HMC needs the posterior to be smooth where it has mass. Under a sparse
-//! prior (well below one pseudo-fragment per transcript) a transcript with no
-//! unique fragments has a density that diverges at `ν = 0` and most of its
-//! mass piled against it; no smooth reparameterisation makes that easy to
-//! integrate, and the sampler stops being exact in practice.
-//! [`NUTS_MIN_PRIOR`] is the smallest per-transcript prior the engine is
-//! validated for; [`crate::GibbsOptions::check_sampler_prior`] enforces it
-//! before any work is done, and [`nuts_sample`] asserts it.
+//! A prior that varies by transcript (`--perNucleotidePrior`) must give every
+//! transcript at least [`NUTS_MIN_PRIOR`]. A flat per-transcript prior may go
+//! down to [`NUTS_SPARSE_MIN_PRIOR`]; below [`NUTS_MIN_PRIOR`] blocks with
+//! shapes under 0.5 use the sparse configuration (compressed coordinates,
+//! split moves, an allocation refresh every sweep). See
+//! [`GibbsOptions::check_sampler_prior`].
 
+mod aliases;
 mod hmc;
 mod model;
 mod sampler;
+mod simplex;
 mod target;
 
 use std::sync::Mutex;
@@ -58,9 +60,10 @@ use rayon::prelude::*;
 use crate::packed::PackedEqClasses;
 use crate::uncertainty::{block_rng, GibbsOptions};
 
-/// The smallest per-transcript prior (pseudo-fragments) NUTS supports.
+/// Smallest prior NUTS accepts when the prior varies by transcript, and the
+/// boundary of the sparse configuration for a flat prior.
 ///
-/// Evidence: this engine on a 10M-fragment human simulation (GENCODE, every
+/// Historical evidence for the original geometry: this engine on a 10M-fragment human simulation (GENCODE, every
 /// multi-transcript component, 4 chains × 500 sweeps per prior), compared
 /// with exact quadrature on the 3,794 transcripts of two-transcript components
 /// and with a long Gibbs reference (4 chains × 10,000–20,000 sweeps) on all
@@ -91,6 +94,22 @@ use crate::uncertainty::{block_rng, GibbsOptions};
 /// under VBEM, which is always above this floor.
 pub const NUTS_MIN_PRIOR: f64 = 0.5;
 
+/// Smallest flat per-transcript prior NUTS accepts. Flat priors in
+/// `[NUTS_SPARSE_MIN_PRIOR, NUTS_MIN_PRIOR)` use the sparse configuration;
+/// they were validated against long dispersed-start references at 0.05 and
+/// 0.15 and against long references at 0.1 and 0.25 (first 30 draws of
+/// independent runs, whole samples).
+pub const NUTS_SPARSE_MIN_PRIOR: f64 = 0.05;
+
+/// Below this flat prior, sparse components adapt for longer.
+const LONG_WARMUP_BELOW: f64 = 0.1;
+/// Adaptation sweeps below [`LONG_WARMUP_BELOW`].
+const LONG_WARMUP: usize = 12;
+
+pub(crate) fn sparse_prior(a: f64) -> bool {
+    (NUTS_SPARSE_MIN_PRIOR..NUTS_MIN_PRIOR).contains(&a)
+}
+
 /// What the NUTS engine did, summed over components (sampling sweeps only;
 /// the adaptation sweeps are not counted).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -99,19 +118,50 @@ pub struct NutsStats {
     pub components: u64,
     /// components of one transcript, drawn directly from their Gamma posterior
     pub direct_components: u64,
-    /// transcript blocks over all multi-transcript components
+    /// Components sampled with an exact Dirichlet proposal.
+    pub dirichlet_components: u64,
+    /// Unequal one-row pairs drawn from a finite Gamma mixture.
+    pub exact_pair_components: u64,
+    /// Number of redundant columns integrated out before sampling.
+    pub collapsed_columns: u64,
+    /// transcript blocks over components requiring MCMC
     pub blocks: u64,
     /// blocks updated by NUTS
     pub nuts_blocks: u64,
-    /// NUTS blocks whose dense Laplace precision was not numerically positive
-    /// definite and that use the diagonal metric instead
+    /// NUTS blocks where a dense metric was attempted but the local scale
+    /// or precision failed a numerical check. Can overlap compressed_blocks.
     pub diag_metric_blocks: u64,
-    /// blocks updated by their exact data-augmentation Gibbs conditional
+    /// Conditional Gibbs blocks, including tangent draws with DA fallback
     pub gibbs_blocks: u64,
+    /// Adaptation sweeps per MCMC component, zero if none.
+    pub warmup: usize,
+    /// NUTS blocks in the compressed log/linear coordinates (sparse blocks,
+    /// and ordinary coupled blocks with a member above 100)
+    pub compressed_blocks: u64,
+    pub tangent_blocks: u64,
+    /// Singletons drawn directly from a conditional Gamma mixture.
+    pub exact_scalar_blocks: u64,
+    /// Sparse NUTS blocks taking multiple transitions per sweep.
+    pub repeated_blocks: u64,
+    /// Retained-phase transitions beyond one per NUTS block per sweep.
+    pub extra_transitions: u64,
+    pub pair_proposals: u64,
+    pub pair_acceptances: u64,
+    pub triplet_proposals: u64,
+    pub quartet_proposals: u64,
+    /// Joint mixture, chord and permutation proposals and acceptances, excluding warmup.
+    pub exchange_proposals: u64,
+    pub exchange_acceptances: u64,
+    pub global_da_sweeps: u64,
+
     /// NUTS transitions
     pub transitions: u64,
     /// transitions whose trajectory diverged (energy error > 1000)
     pub divergences: u64,
+    /// Largest number of retained divergent transitions in any one block.
+    pub max_block_divergences: u64,
+    /// Most depth-cap hits in one block, excluding warmup.
+    pub max_block_depth_hits: u64,
     /// transitions that stopped at the tree-depth cap
     pub max_depth_hits: u64,
     /// sum of the tree depths reached
@@ -124,13 +174,31 @@ impl NutsStats {
     fn add(&mut self, o: &NutsStats) {
         self.components += o.components;
         self.direct_components += o.direct_components;
+        self.dirichlet_components += o.dirichlet_components;
+        self.exact_pair_components += o.exact_pair_components;
+        self.collapsed_columns += o.collapsed_columns;
+        self.warmup = self.warmup.max(o.warmup);
+        self.compressed_blocks += o.compressed_blocks;
+        self.tangent_blocks += o.tangent_blocks;
+        self.exact_scalar_blocks += o.exact_scalar_blocks;
+        self.repeated_blocks += o.repeated_blocks;
+        self.extra_transitions += o.extra_transitions;
+        self.pair_proposals += o.pair_proposals;
+        self.pair_acceptances += o.pair_acceptances;
+        self.triplet_proposals += o.triplet_proposals;
+        self.quartet_proposals += o.quartet_proposals;
+        self.exchange_proposals += o.exchange_proposals;
+        self.exchange_acceptances += o.exchange_acceptances;
+        self.global_da_sweeps += o.global_da_sweeps;
         self.blocks += o.blocks;
         self.nuts_blocks += o.nuts_blocks;
         self.diag_metric_blocks += o.diag_metric_blocks;
         self.gibbs_blocks += o.gibbs_blocks;
         self.transitions += o.transitions;
         self.divergences += o.divergences;
+        self.max_block_divergences = self.max_block_divergences.max(o.max_block_divergences);
         self.max_depth_hits += o.max_depth_hits;
+        self.max_block_depth_hits = self.max_block_depth_hits.max(o.max_block_depth_hits);
         self.tree_depth_sum += o.tree_depth_sum;
         self.leapfrog_steps += o.leapfrog_steps;
     }
@@ -149,7 +217,7 @@ impl NutsStats {
         sampler::MAX_DEPTH
     }
 
-    /// Step-size adaptation sweeps run before the first recorded sample.
+    /// Default adaptation length. Read `warmup` for the actual run.
     pub fn warmup_sweeps() -> usize {
         sampler::WARMUP
     }
@@ -161,6 +229,87 @@ fn comp_seed(seed: u64, c: usize) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+/// In a complete component the total is independent of the shares.
+/// Try exact draws with a bounded budget. Conditional on all draws
+/// succeeding, the accepted values are independent target draws.
+/// Discard the entire batch on failure and use an independent stream
+/// for the general sampler. No state-dependent switching during a chain.
+fn direct_simplex(c: &model::Comp, seed: u64, draws: usize) -> Option<Vec<f64>> {
+    use rand_distr::{Distribution, Gamma};
+    #[cfg(test)]
+    if sampler::FORCE_KERNEL.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        return None;
+    }
+    if c.nnz() != c.k().saturating_mul(c.ncls()) {
+        return None;
+    }
+    let split = simplex::Simplex::new(&c.shape, &c.starts, &c.labels, &c.aw, &c.n)?;
+    let rates = split.rates(&c.shape);
+    let total = Gamma::new(c.shape.iter().sum::<f64>() + c.n.iter().sum::<f64>(), 1.).unwrap();
+    let mut rng = block_rng(seed, u64::MAX, 1);
+    let mut out = vec![0.; c.k() * draws];
+    for row in out.chunks_mut(c.k()) {
+        let t = total.sample(&mut rng);
+        if !split.draw(row, t, &[], &mut rng, rates.as_ref(), 64) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Exact finite mixture for a complete isolated pair with one ambiguous row.
+/// Expanding (A x + B y)^n and integrating the two unit-rate Gammas gives
+/// p(k+1)/p(k) = (A/B) (n-k)/(k+1) (a+k)/(b+n-k-1). Conditional on k,
+/// draw independent Gammas. Limit the CDF to about 512 KiB per worker.
+/// Larger counts and rows with a zero coefficient use the general sampler.
+fn direct_pair(c: &model::Comp, seed: u64, draws: usize) -> Option<Vec<f64>> {
+    use rand_distr::{Distribution, Gamma, Open01};
+    #[cfg(test)]
+    if sampler::FORCE_KERNEL.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        return None;
+    }
+    if c.k() != 2
+        || c.ncls() != 1
+        || c.nnz() != 2
+        || c.n[0] > 65536.
+        || !c.aw.iter().all(|&w| w.is_finite() && w > 0.)
+    {
+        return None;
+    }
+    let i = c.labels[0] as usize;
+    let j = c.labels[1] as usize;
+    if i == j {
+        return None;
+    }
+    let n = c.n[0] as usize;
+    let (a, b) = (c.shape[i], c.shape[j]);
+    let log_r = c.aw[0].ln() - c.aw[1].ln();
+    let mut w = vec![0.; n + 1];
+    for k in 0..n {
+        w[k + 1] = w[k] + log_r + ((n - k) as f64).ln() - ((k + 1) as f64).ln()
+            + (a + k as f64).ln()
+            - (b + (n - k - 1) as f64).ln();
+    }
+    let max = w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut mass = 0.;
+    for v in &mut w {
+        mass += (*v - max).exp();
+        *v = mass;
+    }
+    if !mass.is_finite() || mass <= 0. {
+        return None;
+    }
+    let mut rng = block_rng(seed, 0, 0);
+    let mut out = vec![0.; 2 * draws];
+    for row in out.chunks_mut(2) {
+        let u: f64 = Open01.sample(&mut rng);
+        let k = w.partition_point(|&v| v < u * mass);
+        row[i] = Gamma::new(a + k as f64, 1.).unwrap().sample(&mut rng);
+        row[j] = Gamma::new(b + (n - k) as f64, 1.).unwrap().sample(&mut rng);
+    }
+    Some(out)
 }
 
 /// Raw per-transcript draws in the engine's `ν` coordinates (`num_samples ×
@@ -181,17 +330,29 @@ pub fn nuts_draws(
     let nt = p.num_txps;
     let layout = model::Layout::new(p);
     let ncomp = layout.num_components();
-    // Defensive: the CLI rejects configurations that can give a transcript a
-    // prior below the floor before any work starts, so this cannot fire from
-    // a real run. Checked over the transcripts actually sampled.
+    // Warmup is chosen once for the sample from the configured
+    // prior (not from shapes, which unique counts can lift above 0.5).
+    // A sparse prior must be flat; callers check this first.
+    let min_prior = (0..ncomp)
+        .flat_map(|c| layout.comp_txps(c).iter())
+        .map(|&t| prior[t as usize])
+        .fold(f64::INFINITY, f64::min);
+    let sparse = sparse_prior(min_prior);
+    let warmup = if sparse && min_prior < LONG_WARMUP_BELOW {
+        LONG_WARMUP
+    } else {
+        sampler::WARMUP
+    };
     for c in 0..ncomp {
         for &t in layout.comp_txps(c) {
             let a = prior[t as usize];
             assert!(
-                a >= NUTS_MIN_PRIOR * (1.0 - 1e-12),
-                "internal error: the NUTS posterior sampler was called with a prior of {a} for \
-                 transcript {t}, below its supported minimum of {NUTS_MIN_PRIOR} per transcript; \
-                 the configuration should have been rejected at argument validation"
+                if sparse {
+                    a == min_prior
+                } else {
+                    a.is_finite() && a >= NUTS_MIN_PRIOR
+                },
+                "internal error: unsupported NUTS prior {a} for transcript {t}"
             );
         }
     }
@@ -225,7 +386,22 @@ pub fn nuts_draws(
                 .collect()
         } else {
             let comp = layout.build(p, eff_lens, prior, c);
-            sampler::run_component(&comp, seed_c, num_samples, thinning, &mut st)
+            let (comp, groups) = aliases::Groups::collapse(comp);
+            let reduced = &comp;
+            st.collapsed_columns = (txps.len() - reduced.k()) as u64;
+            let totals = if let Some(x) = direct_pair(reduced, seed_c, num_samples) {
+                st.exact_pair_components = 1;
+                x
+            } else if let Some(x) = direct_simplex(reduced, seed_c, num_samples) {
+                st.dirichlet_components = 1;
+                x
+            } else {
+                sampler::run_component(reduced, seed_c, num_samples, thinning, warmup, &mut st)
+            };
+            match groups {
+                Some(g) => g.expand(&totals, seed_c),
+                None => totals,
+            }
         };
         let k = txps.len();
         {
@@ -249,8 +425,7 @@ pub fn nuts_draws(
 ///
 /// # Panics
 ///
-/// If the configuration gives a sampled transcript a prior below
-/// [`NUTS_MIN_PRIOR`] (callers validate first with
+/// If the configuration is outside the supported prior set (callers validate first with
 /// [`GibbsOptions::check_sampler_prior`]).
 pub fn nuts_sample(
     p: &PackedEqClasses,
@@ -263,6 +438,10 @@ pub fn nuts_sample(
     if num_samples == 0 {
         return (Vec::new(), NutsStats::default());
     }
+    assert!(
+        opts.per_transcript_prior || opts.prior >= NUTS_MIN_PRIOR,
+        "internal error: unsupported per-nucleotide prior"
+    );
     let prior = opts.prior_alphas(eff_lens, nt);
     let (mut samples, stats) = nuts_draws(
         p,

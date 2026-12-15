@@ -8,7 +8,7 @@ use crate::EmOptions;
 /// process-wide kernel override).
 static LOCK: Mutex<()> = Mutex::new(());
 
-fn lock() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -53,6 +53,24 @@ fn repeated_only_label_is_a_unique_count_in_a_direct_component() {
     assert_eq!(
         sample(vec![0, 0], vec![0.25, 0.75]),
         sample(vec![0], vec![1.0])
+    );
+}
+
+#[test]
+fn sparse_repeated_weights_match_coalesced_rows() {
+    let _guard = lock();
+    let sample = |ids: Vec<u32>, weights: Vec<f64>| {
+        let data = packed(&[(ids, weights, 10000), (vec![0, 2], vec![0.3, 0.6], 7)], 3);
+        nuts_draws(&data, &[1000., 501., 303.], &[0.05; 3], 30, 1, 501)
+    };
+    assert_eq!(
+        sample(vec![0, 1, 0, 0], vec![0.5, 1., 0.25, 0.25]),
+        sample(vec![0, 1], vec![1., 1.])
+    );
+    // Vanishing rows retain the original multiplicity in uniform fallback.
+    assert_eq!(
+        sample(vec![0, 1, 0], vec![0.; 3]),
+        sample(vec![0, 1], vec![2., 1.])
     );
 }
 
@@ -163,13 +181,14 @@ fn nuts_moments(
     prior: &[f64],
     runs: usize,
     draws: usize,
-) -> (Vec<(f64, f64)>, Vec<(f64, f64)>) {
+) -> (Vec<(f64, f64)>, Vec<(f64, f64)>, Vec<NutsStats>) {
+    let mut diagnostics = Vec::new();
     let k = p.num_txps;
     let mut m1 = vec![Vec::new(); k];
     let mut m2 = vec![Vec::new(); k];
     for r in 0..runs {
         let (d, st) = nuts_draws(p, eff, prior, draws, 1, 1000 + r as u64);
-        assert!(st.divergences * 100 <= st.transitions.max(1), "{st:?}");
+        diagnostics.push(st);
         for i in 0..k {
             let s1: f64 = d.iter().map(|row| row[i]).sum::<f64>() / draws as f64;
             let s2: f64 = d.iter().map(|row| row[i] * row[i]).sum::<f64>() / draws as f64;
@@ -186,7 +205,20 @@ fn nuts_moments(
     (
         m1.iter().map(|v| summ(v)).collect(),
         m2.iter().map(|v| summ(v)).collect(),
+        diagnostics,
     )
+}
+
+fn check_kernels(diagnostics: &[NutsStats], code: u8) {
+    for st in diagnostics {
+        match code {
+            1 => assert!(st.transitions > 0 && st.diag_metric_blocks == 0),
+            2 => assert!(st.transitions > 0 && st.diag_metric_blocks > 0),
+            3 => assert!(st.gibbs_blocks > 0 && st.transitions == 0),
+            _ => {}
+        }
+        assert!(st.divergences * 100 <= st.transitions.max(1), "{st:?}");
+    }
 }
 
 /// Assert NUTS reproduces the exact first and second moments within 4.5
@@ -196,7 +228,7 @@ fn check_exact(classes: &[(Vec<u32>, Vec<f64>, u64)], eff: &[f64], prior: &[f64]
     let p = packed(classes, k);
     let (shape, multi) = nu_model(classes, eff, prior);
     let (mean, var) = exact_moments(&shape, &multi);
-    let (e1, e2) = nuts_moments(&p, eff, prior, 16, 300);
+    let (e1, e2, diagnostics) = nuts_moments(&p, eff, prior, 16, 300);
     for i in 0..k {
         let ex2 = var[i] + mean[i] * mean[i];
         let z1 = (e1[i].0 - mean[i]) / e1[i].1;
@@ -210,6 +242,10 @@ fn check_exact(classes: &[(Vec<u32>, Vec<f64>, u64)], eff: &[f64], prior: &[f64]
             ex2
         );
     }
+    check_kernels(
+        &diagnostics,
+        FORCE_KERNEL.load(std::sync::atomic::Ordering::SeqCst),
+    );
 }
 
 fn two_txp_classes() -> Vec<(Vec<u32>, Vec<f64>, u64)> {
@@ -587,7 +623,7 @@ fn sampler_prior_checks() {
         "--posteriorSampler nuts",
         "--useEM",
         "0.001",
-        "at least 0.5",
+        "at least 0.05",
         "piled against zero",
         "--posteriorSampler gibbs",
     ] {
@@ -627,13 +663,17 @@ fn sampler_prior_checks() {
         em(true, 0.01, false),
     ] {
         assert!(with(&e, NUTS_MIN_PRIOR).is_ok());
-        let err = with(&e, 0.25).unwrap_err();
+        // an explicit prior is flat, so the sparse range applies
+        for p in [0.05, 0.1, 0.25, 0.4999] {
+            assert!(with(&e, p).is_ok(), "{p}");
+        }
+        let err = with(&e, 0.04).unwrap_err();
         assert_eq!(err.source, GibbsPriorSource::Explicit);
         let msg = err.to_string();
         for want in [
-            "--gibbsPrior 0.25",
-            "at least 0.5",
-            "--gibbsPrior 0.5 or more",
+            "--gibbsPrior 0.04",
+            "at least 0.05",
+            "--gibbsPrior 0.05 or more",
         ] {
             assert!(msg.contains(want), "missing {want:?} in: {msg}");
         }
@@ -642,7 +682,7 @@ fn sampler_prior_checks() {
     assert!(nuts(&em(false, 0.01, false))
         .unwrap_err()
         .to_string()
-        .contains("--gibbsPrior 0.5"));
+        .contains("--gibbsPrior 0.05"));
     assert!(nuts(&em(true, 1e-5, true))
         .unwrap_err()
         .to_string()
@@ -696,7 +736,7 @@ fn exact_long_runs_each_kernel() {
     let (mean, var) = exact_moments(&shape, &multi);
     for (code, kernel) in [(1u8, "dense"), (2, "diag"), (3, "gibbs")] {
         FORCE_KERNEL.store(code, std::sync::atomic::Ordering::SeqCst);
-        let (e1, e2) = nuts_moments(&p, &eff, &prior, 16, 20_000);
+        let (e1, e2, diagnostics) = nuts_moments(&p, &eff, &prior, 16, 20_000);
         FORCE_KERNEL.store(0, std::sync::atomic::Ordering::SeqCst);
         for i in 0..2 {
             let ex2 = var[i] + mean[i] * mean[i];
@@ -709,6 +749,7 @@ fn exact_long_runs_each_kernel() {
                 mean[i]
             );
         }
+        check_kernels(&diagnostics, code);
     }
 }
 
@@ -881,4 +922,521 @@ fn refined_centre_fixes_slow_modes_and_keeps_settled_components() {
             assert!(refined.0[0] >= c.shape[0] && refined.0[1] >= c.shape[1]);
         }
     }
+}
+
+#[test]
+fn sparse_list_scaling_and_warmup() {
+    let _g = lock();
+    let draw = |a, scale: f64| {
+        let p = packed(
+            &[
+                (vec![0, 1], vec![scale, scale * 0.5], 99),
+                (vec![1, 2], vec![scale; 2], 1),
+            ],
+            3,
+        );
+        let mut o = GibbsOptions::default()
+            .with_sampler(PosteriorSampler::Nuts)
+            .with_prior(Some(a));
+        o.num_samples = 30;
+        o.thinning = 1;
+        crate::try_posterior_sample(&p, &[1000.; 3], &[50.; 3], &o, 2149801).unwrap()
+    };
+    for a in [0.05, 0.0999, 0.1, 0.15, 0.3, 0.5, 1.] {
+        let (x, r) = draw(a, 1.);
+        assert_eq!(r.nuts.unwrap().warmup, if a < 0.1 { 12 } else { 8 });
+        assert_eq!(x, draw(a, 1e-307).0);
+        assert_eq!(x, draw(a, 1e200).0);
+        assert!(x
+            .iter()
+            .all(|v| (v.iter().sum::<f64>() - 100.).abs() < 1e-8));
+    }
+    for a in [0.05_f64, 0.1, 0.15, 0.49] {
+        let mut o = GibbsOptions::default()
+            .with_sampler(PosteriorSampler::Nuts)
+            .with_prior(Some(a));
+        assert!(o.check_sampler_prior().is_ok());
+        // a per-nucleotide prior below 0.5 stays unsupported
+        o.per_transcript_prior = false;
+        assert!(o.check_sampler_prior().is_err());
+    }
+    let mut o = GibbsOptions::default()
+        .with_sampler(PosteriorSampler::Nuts)
+        .with_prior(Some(0.05_f64.next_down()));
+    assert!(o.check_sampler_prior().is_err());
+    o.prior = 0.01;
+    assert!(o.check_sampler_prior().is_err());
+}
+
+#[test]
+fn reject_unrepresentable_nuts_coefficients() {
+    let p = packed(&[(vec![0, 1], vec![1e-140; 2], 100)], 2);
+    let mut opts = GibbsOptions::default()
+        .with_prior(Some(0.05))
+        .with_sampler(PosteriorSampler::Nuts);
+    opts.num_samples = 30;
+    let err = crate::try_posterior_sample(&p, &[1e200; 2], &[50.; 2], &opts, 3149999).unwrap_err();
+    assert!(err.contains("effective length too large for NUTS"));
+}
+
+#[test]
+fn large_equal_row_keeps_the_exact_between_group_variance() {
+    let _g = lock();
+    for a in [0.05, 0.15] {
+        let p = packed(&[((0..500).collect(), vec![1.; 500], 1_000_000)], 500);
+        let (x, stat) = nuts_draws(&p, &[1000.; 500], &[a; 500], 2000, 1, 3310999);
+        let v = x
+            .iter()
+            .map(|row| (row[..400].iter().sum::<f64>() / row.iter().sum::<f64>() - 0.8).powi(2))
+            .sum::<f64>()
+            / 2000.;
+        assert!((v / (0.16 / (500. * a + 1.)) - 1.).abs() < 0.15);
+        assert_eq!(stat.dirichlet_components, 1);
+        assert_eq!(stat.transitions, 0);
+    }
+}
+
+#[test]
+fn flat_large_component_uses_adjusted_weights_and_unique_counts() {
+    let _g = lock();
+    let k = sampler::BLOCK_MAX + 1;
+    let mut c = model::Comp {
+        shape: vec![0.05; k],
+        n: vec![1000.],
+        starts: vec![0, k],
+        aw: vec![1.; k],
+        labels: (0..k as u32).collect(),
+    };
+    c.shape[0] += 20.;
+    let x = direct_simplex(&c, 3311001, 1000).unwrap();
+    let total = x.iter().sum::<f64>() / 1000.;
+    let share = x
+        .chunks_exact(k)
+        .map(|r| r[0] / r.iter().sum::<f64>())
+        .sum::<f64>()
+        / 1000.;
+    let s = 0.05 * k as f64 + 20.;
+    assert!((total - 1000. - s).abs() < 5.);
+    assert!((share - 20.05 / s).abs() < 0.02);
+
+    // Even a one-ulp difference in the length-adjusted coefficients
+    // makes the likelihood depend on the shares.
+    c.aw[0] = 1. + f64::EPSILON;
+    assert!(direct_simplex(&c, 1, 1).is_some());
+    c.aw[0] = 1.01;
+    assert!(direct_simplex(&c, 1, 1).is_some());
+    c.aw[0] = 1.;
+    c.shape.fill(0.5);
+    assert!(direct_simplex(&c, 1, 1).is_some());
+    c.shape.fill(0.15);
+    c.aw.push(1.);
+    c.labels.push(0);
+    c.starts[1] += 1;
+    assert!(direct_simplex(&c, 1, 1).is_none());
+}
+
+#[test]
+fn exact_whole_one_row_components() {
+    let _g = lock();
+    for a in [0.05, 0.15, 0.5, 1.] {
+        let classes = vec![(vec![1, 0], vec![0.35, 1.], 13), (vec![1], vec![1.], 3)];
+        check_exact(&classes, &[500., 320.], &[a; 2], "weighted pair");
+        let p = packed(&classes, 2);
+        let draw = |thin| nuts_draws(&p, &[500., 320.], &[a; 2], 100, thin, 2001);
+        let (x, st) = draw(1);
+        assert_eq!(x, draw(9).0);
+        assert_eq!(st.exact_pair_components, 1);
+        assert_eq!(st.transitions, 0);
+        let flat = vec![(vec![2, 1, 0], vec![1.; 3], 7), (vec![1], vec![1.], 2)];
+        check_exact(&flat, &[500.; 3], &[a; 3], "flat simplex");
+        assert_eq!(
+            nuts_draws(&packed(&flat, 3), &[500.; 3], &[a; 3], 10, 1, 777)
+                .1
+                .dirichlet_components,
+            1
+        );
+    }
+    for (n, exact) in [(65536, 1), (65537, 0)] {
+        let p = packed(&[(vec![0, 1], vec![1e-50, 1.], n)], 2);
+        let (x, st) = nuts_draws(&p, &[200.; 2], &[0.15; 2], 10, 1, 3);
+        assert!(x.iter().all(|r| r[1] > 60000. && r[0] < 20.));
+        assert_eq!(st.exact_pair_components, exact);
+    }
+    let p = packed(
+        &[(vec![0, 1], vec![1., 2.], 4), (vec![1, 2], vec![1., 1.], 5)],
+        3,
+    );
+    let (_, st) = nuts_draws(&p, &[200.; 3], &[0.05; 3], 10, 1, 300);
+    assert_eq!(st.dirichlet_components + st.exact_pair_components, 0);
+    assert!(st.transitions > 0);
+}
+
+#[test]
+fn grouped_splits_keep_unique_counts_and_ignore_label_order() {
+    let _g = lock();
+    // Two identical columns with different unique counts. The order
+    // changes across the shared classes, as do the coefficients.
+    let rows = vec![
+        (vec![1, 0], vec![1.; 2], 4),
+        (vec![0, 2, 1], vec![0.3, 1., 0.3], 5),
+        (vec![1], vec![1.], 3),
+        (vec![2], vec![1.], 4),
+    ];
+    for a in [0.05, 0.15, 0.5, 1.] {
+        check_exact(&rows, &[400.; 3], &[a; 3], "collapsed with uniques");
+        let (_, st) = nuts_draws(&packed(&rows, 3), &[400.; 3], &[a; 3], 30, 1, 123);
+        assert_eq!(st.collapsed_columns, 1);
+        assert_eq!(st.exact_pair_components, 1);
+    }
+    let mut rows = rows;
+    rows[1].1[2] += 1e-12;
+    assert_eq!(
+        nuts_draws(&packed(&rows, 3), &[400.; 3], &[0.5; 3], 30, 1, 123)
+            .1
+            .collapsed_columns,
+        0
+    );
+}
+
+#[test]
+fn near_flat_wide_row_crosses_the_block_limit() {
+    let _g = lock();
+    let k = 420;
+    let weights = (0..k).map(|i| 1. + i as f64 * 1e-14).collect();
+    let p = packed(&[((0..k as u32).collect(), weights, 1000000)], k);
+    for a in [0.05, 0.15] {
+        // The total likelihood ratio differs from unity by < 5e-6.
+        let (x, st) = nuts_draws(&p, &vec![1000.; k], &vec![a; k], 3000, 1, 5511);
+        let mu = 400. / 420.;
+        let v = x
+            .iter()
+            .map(|r| (r[..400].iter().sum::<f64>() / r.iter().sum::<f64>() - mu).powi(2))
+            .sum::<f64>()
+            / 3000.;
+        assert!((0.82..1.18).contains(&(v * (420. * a + 1.) / (mu * (1. - mu)))));
+        assert_eq!(st.dirichlet_components, 1);
+        assert_eq!(st.collapsed_columns, 0);
+    }
+}
+
+#[test]
+fn unbalanced_three_member_ridge_in_short_runs() {
+    let _g = lock();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    // Exact summation over the two independent class allocations,
+    // optionally tilted by 1 - 0.9 * share[2].
+    for (a, expected) in [(0.05, [0.988633, 0.927229]), (0.15, [0.947525, 0.749187])] {
+        let mut rows = vec![
+            (vec![0, 2], vec![1., 0.95], 9500),
+            (vec![1, 2], vec![1., 0.05], 500),
+        ];
+        for target in expected {
+            let p = packed(&rows, 3);
+            let mut sum = 0.;
+            let mut routed = true;
+            for seed in 5000..5128 {
+                let (x, st) = pool.install(|| nuts_draws(&p, &[1000.; 3], &[a; 3], 30, 1, seed));
+                routed &= st.triplet_proposals > 0;
+                sum += x.iter().map(|r| r[2] / r.iter().sum::<f64>()).sum::<f64>();
+            }
+            assert!((sum / 3840. - target).abs() < 0.06);
+            assert!(routed);
+            rows.push((vec![0, 1, 2], vec![1., 1., 0.1], 1));
+        }
+    }
+}
+
+#[test]
+fn weak_link_with_tiny_tilt_keeps_conditional_variance() {
+    let _g = lock();
+    let p = packed(
+        &[
+            (vec![0, 1], vec![1., 1. + 1e-12], 1_000_000),
+            (vec![0, 1, 2], vec![1.; 3], 1),
+            (vec![2], vec![1.], 500),
+        ],
+        3,
+    );
+    for a in [0.05, 0.15, 0.5, 1., 2.] {
+        let (x, st) = nuts_draws(&p, &[1000.; 3], &[a; 3], 2000, 1, 45111);
+        let v = x
+            .iter()
+            .map(|r| (r[0] / (r[0] + r[1]) - 0.5).powi(2))
+            .sum::<f64>()
+            / 2000.;
+        assert!((0.85..1.15).contains(&(v * 4. * (2. * a + 1.))));
+        assert_eq!(st.collapsed_columns, 0);
+        assert_eq!(st.gibbs_blocks, 2);
+    }
+}
+#[test]
+fn single_row_rates_match_independent_allocation_moments() {
+    let _g = lock();
+    let rows = vec![
+        (vec![2, 0, 1], vec![0.5, 0.08, 1.], 10),
+        (vec![0], vec![1.], 2),
+    ];
+    for a in [0.05, 0.15, 0.5, 1.] {
+        check_exact(&rows, &[700.; 3], &[a; 3], "one tilted row");
+    }
+}
+
+#[test]
+fn grouped_carrier_is_still_a_triplet() {
+    let _g = lock();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    for (a, m, target) in [(0.05, 11, 0.99575), (0.15, 4, 0.97605)] {
+        let row = |i, w, n| {
+            let mut ids = vec![i];
+            ids.extend(2..m as u32 + 2);
+            let mut ws = vec![1.];
+            ws.extend(vec![w; m]);
+            (ids, ws, n)
+        };
+        let p = packed(&[row(0, 0.95, 9500), row(1, 0.05, 500)], m + 2);
+        let mut sum = 0.;
+        let mut routed = true;
+        for seed in 5670..5798 {
+            let (x, st) =
+                pool.install(|| nuts_draws(&p, &vec![1000.; m + 2], &vec![a; m + 2], 30, 1, seed));
+            routed &= st.collapsed_columns == m as u64 - 1 && st.triplet_proposals > 0;
+            sum += x
+                .iter()
+                .map(|r| r[2..].iter().sum::<f64>() / r.iter().sum::<f64>())
+                .sum::<f64>();
+        }
+        assert!((sum / 3840. - target).abs() < 0.02);
+        assert!(routed);
+    }
+}
+
+#[test]
+fn weak_linear_tilt_keeps_ordinary_pair_moments() {
+    let _g = lock();
+    for b in [0.1, 0.49, 0.51] {
+        let p = packed(
+            &[
+                (vec![0, 1], vec![1.; 2], 1_000_000),
+                (vec![0, 1, 2], vec![1., b, 1.], 1),
+                (vec![2], vec![1.], 500),
+            ],
+            3,
+        );
+        let (x, st) = nuts_draws(&p, &[1000.; 3], &[0.5; 3], 2000, 1, 45111);
+        let f: Vec<_> = x.iter().map(|r| r[0] / (r[0] + r[1])).collect();
+        let h = 1_000_001.;
+        let expected = 0.5 + (1. - b) * 0.125 * h / (h * (1. + b) * 0.5 + 500.5);
+        assert!((f.iter().sum::<f64>() / 2000. - expected).abs() < 0.04);
+        let v = f.iter().map(|t| (t - 0.5).powi(2)).sum::<f64>() / 2000.;
+        assert!((v - 0.125).abs() < 0.012);
+        assert_eq!(st.gibbs_blocks, 2);
+    }
+}
+
+#[test]
+fn two_varying_classes_preserve_allocation_moments() {
+    let _g = lock();
+    for a in [0.05, 0.15, 0.5, 1.] {
+        let rows = vec![
+            (vec![2, 0, 1], vec![0.5, 0.08, 1.], 5),
+            (vec![1, 0, 2], vec![0.6, 0.9, 0.4], 4),
+        ];
+        check_exact(&rows, &[700.; 3], &[a; 3], "two tilts");
+    }
+}
+
+#[test]
+fn partial_weak_link_at_half_prior() {
+    let _g = lock();
+    let p = packed(
+        &[
+            (vec![0, 1], vec![1.; 2], 1_000_000),
+            (vec![0, 2], vec![1.; 2], 1),
+            (vec![2], vec![1.], 500),
+        ],
+        3,
+    );
+    let (x, st) = nuts_draws(&p, &[1000.; 3], &[0.5; 3], 3000, 1, 1531);
+    let f = x.iter().map(|r| r[0] / (r[0] + r[1])).sum::<f64>() / 3000.;
+    assert!((f - 0.74975).abs() < 0.025);
+    assert_eq!(st.gibbs_blocks, 2);
+}
+
+#[test]
+fn repeated_sparse_transitions_count_inner_work_only() {
+    let _guard = lock();
+    // Eight overlapping three-label rows, with identical expected
+    // allocations. An ordinary prior removes the sparse route.
+    for (a, steps) in [(0.05, 6), (0.15, 2), (0.5, 1)] {
+        let c = super::model::Comp {
+            shape: vec![a; 8],
+            starts: (0..=8).map(|i| 3 * i).collect(),
+            labels: (0..8).flat_map(|i| [i, (i + 1) % 8, (i + 2) % 8]).collect(),
+            aw: vec![1.; 24],
+            n: vec![90.; 8],
+        };
+        let run = |threads| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    let mut st = super::NutsStats::default();
+                    let x = super::sampler::run_component(&c, 129, 7, 3, 8, &mut st);
+                    (x, st)
+                })
+        };
+        let (x, st) = run(1);
+        assert_eq!(st.nuts_blocks, 1);
+        assert_eq!(st.transitions, 21 * steps);
+        assert_eq!(st.repeated_blocks, u64::from(steps > 1));
+        assert_eq!(st.extra_transitions, 21 * (steps - 1));
+        assert_eq!(x.len(), 7 * 8);
+        assert!(x.iter().all(|v| v.is_finite() && *v >= 0.));
+        assert_eq!((x, st), run(3));
+    }
+}
+
+#[test]
+fn ordinary_splits_match_tilt_and_restore_coordinates() {
+    let _guard = lock();
+    for a in [0.5, 1.] {
+        // With T=x0+x1 and F=x0/T, the two rows contribute
+        // T^3001 (0.1 + 0.9 F). Thus F is a tilted Beta(a,a).
+        // Exercise the block transition itself, bypassing shortcuts.
+        let c = super::model::Comp {
+            shape: vec![a; 2],
+            starts: vec![0, 2, 4],
+            labels: vec![0, 1, 0, 1],
+            aw: vec![1., 1., 1., 0.1],
+            n: vec![3000., 1.],
+        };
+        let mut st = super::NutsStats::default();
+        let x = super::sampler::run_component(&c, 52409, 12000, 1, 8, &mut st);
+        let f: Vec<_> = x
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|r| r[0] / (r[0] + r[1]))
+            .collect();
+        let m = f.iter().sum::<f64>() / f.len() as f64;
+        let v = f.iter().map(|&z| (z - 0.5).powi(2)).sum::<f64>() / f.len() as f64;
+        let centre2 = 0.25 / (2. * a + 1.);
+        assert!((m - 0.5 - 0.9 / 0.55 * centre2).abs() < 0.015);
+        assert!((v - centre2).abs() < 0.006);
+        assert!(st.pair_acceptances > 0 && st.pair_acceptances <= st.pair_proposals);
+        assert_eq!(st.transitions, 12000);
+        assert_eq!(st.global_da_sweeps, if a == 1. { 0 } else { 3000 });
+    }
+}
+
+#[test]
+fn isolated_ordinary_cycle_refreshes_both_sides() {
+    let _guard = lock();
+    for a in [0.5, 1.] {
+        let c = super::model::Comp {
+            shape: vec![a; 6],
+            starts: vec![0, 2, 4, 6, 8, 10, 12, 18],
+            labels: (0..6).flat_map(|i| [i, (i + 1) % 6]).chain(0..6).collect(),
+            aw: vec![1.; 12]
+                .into_iter()
+                .chain([1., 0.1].repeat(3))
+                .collect(),
+            n: vec![10000.; 6].into_iter().chain([1.]).collect(),
+        };
+        let mut st = super::NutsStats::default();
+        let x = super::sampler::run_component(&c, 52413, 1200, 1, 8, &mut st);
+        let f: Vec<_> = x
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .map(|r| r.iter().step_by(2).sum::<f64>() / r.iter().sum::<f64>())
+            .collect();
+        assert!(f.iter().any(|&z| z < 0.1) && f.iter().any(|&z| z > 0.9));
+        assert!(st.divergences < 12);
+        assert!(st.exchange_acceptances > 0 && st.exchange_acceptances <= st.exchange_proposals);
+    }
+}
+
+#[test]
+fn collapsed_cycle_keeps_ordinary_exchange_after_sparse_aliases() {
+    let _guard = lock();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    // Four copies at 0.15 have the same posterior on their sum as
+    // one column at 0.60. Compare short chains on a tilted six-cycle.
+    let run = |copies: u32, a: f64| {
+        let mut rows = Vec::new();
+        for i in 0..6 {
+            let ids = (0..copies)
+                .flat_map(|j| [6 * j + i, 6 * j + (i + 1) % 6])
+                .collect();
+            rows.push((ids, vec![1.; 2 * copies as usize], 10_000));
+        }
+        let k = 6 * copies as usize;
+        rows.push(((0..k as u32).collect(), [1., 0.1].repeat(k / 2), 1));
+        let p = packed(&rows, k);
+        let mut mass = 0.;
+        let mut div = 0;
+        let mut ex = 0;
+        for seed in 81200..81264 {
+            let (x, st) =
+                pool.install(|| nuts_draws(&p, &vec![1000.; k], &vec![a; k], 30, 1, seed));
+            for r in x {
+                mass += r.iter().step_by(2).sum::<f64>() / r.iter().sum::<f64>();
+            }
+            div += st.divergences;
+            ex += st.exchange_proposals;
+        }
+        (mass / 1920., div, ex)
+    };
+    for (copies, a, mean) in [(4, 0.15, 0.80), (7, 0.15, 0.62), (20, 0.05, 0.63)] {
+        let base = run(1, a * f64::from(copies));
+        let grouped = run(copies, a);
+        assert!((grouped.0 - mean).abs() < 0.07, "{grouped:?}");
+        assert!((base.0 - grouped.0).abs() < 0.05, "{base:?} {grouped:?}");
+        assert!(grouped.1 < 20, "{grouped:?}");
+        assert!(grouped.2 > 0);
+    }
+}
+
+#[test]
+fn four_member_tilt_crosses_the_ridge_in_short_runs() {
+    let _guard = lock();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    // The four strong rows constrain neighbouring sums. A useful move
+    // shifts both even members together against the odd members.
+    let mut rows: Vec<_> = (0..4)
+        .map(|i| (vec![i, (i + 1) % 4], vec![1.; 2], 2000))
+        .collect();
+    rows.push((vec![0, 1, 2, 3], vec![1., 0.1, 1., 0.1], 1));
+    let p = packed(&rows, 4);
+    let (mut mean, mut within) = (0., 0.);
+    for seed in 23000..23128 {
+        let (x, _) = pool.install(|| nuts_draws(&p, &[1000.; 4], &[0.05; 4], 30, 1, seed));
+        let f: Vec<_> = x
+            .iter()
+            .map(|r| (r[0] + r[2]) / r.iter().sum::<f64>())
+            .collect();
+        let m = f.iter().sum::<f64>() / 30.;
+        mean += m;
+        within += f.iter().map(|t| (t - m).powi(2)).sum::<f64>() / 29.;
+    }
+    assert!(
+        (0.80..0.98).contains(&(mean / 128.)),
+        "mean {}",
+        mean / 128.
+    );
+    assert!(within / 128. > 0.03, "within {}", within / 128.);
 }

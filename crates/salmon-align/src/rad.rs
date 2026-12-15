@@ -139,25 +139,43 @@ fn log_sampler_report(r: &salmon_infer::SamplerReport) {
     };
     tracing::info!(
         "NUTS posterior sampler: {} samples (thinning {}) over {} components ({} drawn \
-         directly); {} blocks ({} NUTS, {} data-augmentation Gibbs); {} transitions, mean \
-         tree depth {:.2}, {} divergent, {} at the depth cap",
+         directly); {} blocks ({} NUTS, {} conditional Gibbs); {} transitions, mean \
+         tree depth {:.2}, {} divergent (maximum {} in a block), {} at the depth cap",
         r.num_samples,
         r.thinning,
         n.components,
-        n.direct_components,
+        n.direct_components + n.dirichlet_components + n.exact_pair_components,
         n.blocks,
         n.nuts_blocks,
         n.gibbs_blocks,
         n.transitions,
         n.mean_tree_depth(),
         n.divergences,
+        n.max_block_divergences,
         n.max_depth_hits
     );
-    if n.diag_metric_blocks > 0 {
+    if n.compressed_blocks + n.tangent_blocks + n.exact_scalar_blocks > 0 {
+        tracing::info!(
+            "NUTS uses {} blocks with compressed coordinates. The Gibbs count includes {} tangent blocks and {} exact singletons. {} sparse blocks took {} extra NUTS transitions. \
+             Tried {} pair moves and scheduled {} triplet and {} quartet moves. Accepted {} of {} scheduled joint proposals.",
+            n.compressed_blocks,
+            n.tangent_blocks,
+            n.exact_scalar_blocks,
+            n.repeated_blocks,
+            n.extra_transitions,
+            n.pair_proposals,
+            n.triplet_proposals,
+            n.quartet_proposals,
+            n.exchange_acceptances,
+            n.exchange_proposals
+        );
+    }
+    let fallback = n.diag_metric_blocks;
+    if fallback > 0 {
         tracing::debug!(
             "NUTS: {} blocks had a Laplace precision that was not numerically positive \
              definite and used the diagonal metric",
-            n.diag_metric_blocks
+            fallback
         );
     }
     if n.divergences * 100 > n.transitions {
