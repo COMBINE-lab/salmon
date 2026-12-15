@@ -370,12 +370,7 @@ pub(crate) fn find_mode(c: &Comp, max_iter: usize, refine: usize) -> (Vec<f64>, 
                 rr.iter_mut().for_each(|v| *v = 0.0);
                 accumulate(th, rr, ch * ncl / NCH, (ch + 1) * ncl / NCH);
             });
-            r.iter_mut().for_each(|v| *v = 0.0);
-            for rr in &parts {
-                for (a, b) in r.iter_mut().zip(rr) {
-                    *a += b;
-                }
-            }
+            merge_parts(&parts, r);
         } else {
             r.iter_mut().for_each(|v| *v = 0.0);
             accumulate(th, r, 0, ncl);
@@ -385,14 +380,32 @@ pub(crate) fn find_mode(c: &Comp, max_iter: usize, refine: usize) -> (Vec<f64>, 
     for _ in 0..max_iter {
         rates(&theta, &mut r);
         steps += 1;
-        let mut maxrel: f64 = 0.0;
-        for i in 0..k {
-            let new = c.shape[i] + theta[i] * r[i];
-            if new > 1e-2 {
-                maxrel = maxrel.max(((new - theta[i]) / new).abs());
-            }
-            theta[i] = new;
-        }
+        // Elementwise update; the maximum is order-independent, so the
+        // parallel form gives the same result as the serial loop.
+        let step = |(th, (rv, sh)): (&mut f64, (&f64, &f64))| {
+            let new = sh + *th * rv;
+            let rel = if new > 1e-2 {
+                ((new - *th) / new).abs()
+            } else {
+                0.0
+            };
+            *th = new;
+            rel
+        };
+        let maxrel = if big {
+            theta
+                .par_iter_mut()
+                .zip(r.par_iter().zip(c.shape.par_iter()))
+                .with_min_len(4096)
+                .map(step)
+                .reduce(|| 0.0, f64::max)
+        } else {
+            theta
+                .iter_mut()
+                .zip(r.iter().zip(c.shape.iter()))
+                .map(step)
+                .fold(0.0, f64::max)
+        };
         if maxrel < 1e-4 {
             break;
         }
@@ -415,10 +428,23 @@ pub(crate) fn find_mode(c: &Comp, max_iter: usize, refine: usize) -> (Vec<f64>, 
         for j in 0..batch {
             rates(&y, &mut r);
             let momentum = j as f64 / (j + 3) as f64;
-            for i in 0..k {
-                let next = c.shape[i] + y[i] * r[i];
-                y[i] = (next + momentum * (next - prev[i])).max(c.shape[i]);
-                prev[i] = next;
+            let step = |(yi, (pi, (ri, si))): (&mut f64, (&mut f64, (&f64, &f64)))| {
+                let next = si + *yi * ri;
+                *yi = (next + momentum * (next - *pi)).max(*si);
+                *pi = next;
+            };
+            if big {
+                y.par_iter_mut()
+                    .zip(
+                        prev.par_iter_mut()
+                            .zip(r.par_iter().zip(c.shape.par_iter())),
+                    )
+                    .with_min_len(4096)
+                    .for_each(step);
+            } else {
+                y.iter_mut()
+                    .zip(prev.iter_mut().zip(r.iter().zip(c.shape.iter())))
+                    .for_each(step);
             }
         }
         steps += batch;
@@ -458,12 +484,23 @@ fn class_pass(c: &Comp, width: usize, f: &(dyn Fn(usize, &mut [f64]) + Sync)) ->
         })
         .collect();
     let mut out = vec![0.0; width];
-    for part in &parts {
-        for (a, b) in out.iter_mut().zip(part) {
-            *a += b;
-        }
-    }
+    merge_parts(&parts, &mut out);
     out
+}
+
+/// `out[i] = 0 + parts[0][i] + parts[1][i] + …`, summed in part order for
+/// every element (the serial loop's order), in parallel over elements.
+fn merge_parts(parts: &[Vec<f64>], out: &mut [f64]) {
+    out.par_iter_mut()
+        .enumerate()
+        .with_min_len(4096)
+        .for_each(|(i, o)| {
+            let mut s = 0.0;
+            for p in parts {
+                s += p[i];
+            }
+            *o = s;
+        });
 }
 
 /// The fixed-point residual `g = shape + Σ_c n_c p_c − ν` and the
@@ -783,12 +820,23 @@ pub(crate) fn build_blocks(c: &Comp, part: &[Vec<u32>]) -> Vec<Block> {
             let mut labels = Vec::new();
             let mut aw = Vec::new();
             let mut n = Vec::with_capacity(cls.len());
+            // A row lists each member once: a repeated member's
+            // coefficients are summed (the layout already coalesces
+            // repeats, so this only matters for directly built inputs).
+            let mut slot = vec![usize::MAX; idx.len()];
             starts.push(0usize);
             for &ci in &cls {
                 let (s, e) = c.span(ci as usize);
+                let row = labels.len();
                 for j in s..e {
                     let l = c.labels[j] as usize;
                     if bid[l] == b as u32 {
+                        let t = loc[l] as usize;
+                        if slot[t] != usize::MAX && slot[t] >= row {
+                            aw[slot[t]] += c.aw[j];
+                            continue;
+                        }
+                        slot[t] = labels.len();
                         labels.push(loc[l]);
                         aw.push(c.aw[j]);
                     }
@@ -796,6 +844,11 @@ pub(crate) fn build_blocks(c: &Comp, part: &[Vec<u32>]) -> Vec<Block> {
                 starts.push(labels.len());
                 n.push(c.n[ci as usize]);
             }
+            // Exact sizes: the blocks together hold a copy of the whole
+            // component, so growth slack would cost hundreds of MiB.
+            labels.shrink_to_fit();
+            aw.shrink_to_fit();
+            cls.shrink_to_fit();
             Block {
                 shape: idx.iter().map(|&i| c.shape[i as usize]).collect(),
                 starts,

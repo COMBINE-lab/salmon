@@ -259,9 +259,10 @@ struct Swaps {
     cycles: Vec<Cycle>,
     exchange: Option<Box<faces::Exchange>>,
     pairs: Vec<(u32, u32, f64, PairDraw)>,
-    /// member → its classes `(block class, A)`, ascending in block class
+    /// member → its classes `(block class, position in the block's CSR)`,
+    /// ascending in block class; the coefficient is `b.aw[position]`
     starts: Vec<usize>,
-    items: Vec<(u32, f64)>,
+    items: Vec<(u32, u32)>,
 }
 
 /// A sparse transcript can carry two different classes whose alternatives
@@ -613,7 +614,7 @@ fn accept_split(
 }
 
 impl Swaps {
-    fn classes(&self, i: usize) -> &[(u32, f64)] {
+    fn classes(&self, i: usize) -> &[(u32, u32)] {
         &self.items[self.starts[i]..self.starts[i + 1]]
     }
 
@@ -675,38 +676,29 @@ impl Swaps {
             starts[i + 1] += starts[i];
         }
         let mut fill = starts.clone();
-        let mut items = vec![(0u32, 0.0f64); b.labels.len()];
+        // A block row lists each member at most once (`build_blocks`
+        // coalesces repeats), so each (member, class) pair is one CSR
+        // position.
+        let mut items = vec![(0u32, 0u32); b.labels.len()];
         for ci in 0..b.ncls() {
             let (s, e) = b.span(ci);
             for j in s..e {
                 let l = b.labels[j] as usize;
-                items[fill[l]] = (ci as u32, b.aw[j]);
+                debug_assert!(
+                    fill[l] == starts[l] || items[fill[l] - 1].0 != ci as u32,
+                    "repeated member in a block row"
+                );
+                items[fill[l]] = (ci as u32, j as u32);
                 fill[l] += 1;
             }
-        }
-        // a class may list a transcript more than once: one entry per
-        // (member, class), with the weights summed
-        let mut merged: Vec<(u32, f64)> = Vec::with_capacity(items.len());
-        let mut mstarts = vec![0usize; kb + 1];
-        for i in 0..kb {
-            let first = merged.len();
-            for &(ci, a) in &items[starts[i]..starts[i + 1]] {
-                let n = merged.len();
-                if n > first && merged[n - 1].0 == ci {
-                    merged[n - 1].1 += a;
-                } else {
-                    merged.push((ci, a));
-                }
-            }
-            mstarts[i + 1] = merged.len();
         }
         let mut sw = Self {
             triples: Vec::new(),
             cycles: Vec::new(),
             exchange: None,
             pairs: Vec::new(),
-            starts: mstarts,
-            items: merged,
+            starts,
+            items,
         };
         let mut seen = std::collections::BTreeSet::new();
         let mut cand: Vec<(f64, usize)> = Vec::new();
@@ -746,8 +738,8 @@ impl Swaps {
                                 .map(|q| th[b.labels[q] as usize] * b.aw[q])
                                 .sum::<f64>();
                         if d > 0.0 {
-                            si += b.n[k] * ci[a].1 / d;
-                            sj += b.n[k] * cj[c].1 / d;
+                            si += b.n[k] * b.aw[ci[a].1 as usize] / d;
+                            sj += b.n[k] * b.aw[cj[c].1 as usize] / d;
                         }
                         a += 1;
                         c += 1;
@@ -1112,8 +1104,7 @@ fn update_splits(st: &mut BState, b: &Block, warm: bool) {
             let (di, dj) = (ni - ti, nj - tj);
             let mut lr = -di - dj + power;
             // merge the two members' class lists (each ascending in block
-            // class, one entry per class: `Swaps::new` sums a member listed
-            // twice in a class)
+            // class, one entry per class)
             let (ci, cj) = (sw.classes(i), sw.classes(j));
             let (mut a, mut c) = (0, 0);
             st.swap_buf.clear();
@@ -1123,11 +1114,11 @@ fn update_splits(st: &mut BState, b: &Block, warm: bool) {
                 let k = ka.min(kc);
                 let mut delta = 0.0;
                 if ka == k {
-                    delta += ci[a].1 * di;
+                    delta += b.aw[ci[a].1 as usize] * di;
                     a += 1;
                 }
                 if kc == k {
-                    delta += cj[c].1 * dj;
+                    delta += b.aw[cj[c].1 as usize] * dj;
                     c += 1;
                 }
                 let d0 = st.newd[k as usize];
@@ -1232,41 +1223,36 @@ fn global_da_sweep(
     let ncl = c.ncls();
     let k = c.k();
     let th: &[f64] = theta;
-    // Keep the stream for each block and the global fold order fixed.
-    // Limit peak scratch to a few blocks per worker even for giant components.
-    let mut alloc = vec![0.0; k];
-    let mut j = 0usize;
-    let blocks = ncl.div_ceil(DA_CLASS_BLOCK);
-    let window = 4 * rayon::current_num_threads();
-    for first in (0..blocks).step_by(window) {
-        let draws: Vec<Vec<u64>> = (first..(first + window).min(blocks))
-            .into_par_iter()
-            .map(|bi| {
-                let mut rng = block_rng(seed, sweep, 2 * bi as u64 + 1);
-                let (c0, c1) = (bi * DA_CLASS_BLOCK, ((bi + 1) * DA_CLASS_BLOCK).min(ncl));
-                let mut out: Vec<u64> = Vec::with_capacity(c.starts[c1] - c.starts[c0]);
-                let mut probs: Vec<f64> = Vec::new();
-                let mut dr: Vec<u64> = Vec::new();
-                for ci in c0..c1 {
-                    let (s, e) = c.span(ci);
-                    probs.clear();
-                    for j in s..e {
-                        probs.push(th[c.labels[j] as usize] * c.aw[j]);
-                    }
-                    multinomial_into(c.n[ci] as u64, &probs, &mut rng, &mut dr);
-                    // Packed counts and multinomial allocations are u64.
-                    out.extend_from_slice(&dr);
+    // Allocations are whole fragment counts, so summing them as integers is
+    // exact and order-free; converting the total once gives the same f64 as
+    // the serial floating-point sum (every partial sum is an integer below
+    // 2^53). Each class block keeps its own stream.
+    let counts: Vec<std::sync::atomic::AtomicU64> = (0..k)
+        .map(|_| std::sync::atomic::AtomicU64::new(0))
+        .collect();
+    (0..ncl.div_ceil(DA_CLASS_BLOCK))
+        .into_par_iter()
+        .for_each(|bi| {
+            let mut rng = block_rng(seed, sweep, 2 * bi as u64 + 1);
+            let (c0, c1) = (bi * DA_CLASS_BLOCK, ((bi + 1) * DA_CLASS_BLOCK).min(ncl));
+            let mut probs: Vec<f64> = Vec::new();
+            let mut dr: Vec<u64> = Vec::new();
+            for ci in c0..c1 {
+                let (s, e) = c.span(ci);
+                probs.clear();
+                for j in s..e {
+                    probs.push(th[c.labels[j] as usize] * c.aw[j]);
                 }
-                out
-            })
-            .collect();
-        for blk in draws {
-            for x in blk {
-                alloc[c.labels[j] as usize] += x as f64;
-                j += 1;
+                multinomial_into(c.n[ci] as u64, &probs, &mut rng, &mut dr);
+                for (j, &x) in (s..e).zip(&dr) {
+                    if x > 0 {
+                        counts[c.labels[j] as usize]
+                            .fetch_add(x, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
             }
-        }
-    }
+        });
+    let alloc: Vec<f64> = counts.into_iter().map(|v| v.into_inner() as f64).collect();
     let al: &[f64] = &alloc;
     match ln_theta {
         None => theta
@@ -1550,10 +1536,13 @@ pub(crate) fn run_component(
             for &(r0, r1) in &ranges {
                 let dref: &[f64] = dall;
                 if r1 - r0 >= PAR_BLOCKS {
+                    // Blocks of a colour are independent and own their
+                    // streams, so scheduling cannot change the draws. Single
+                    // blocks per task let idle workers steal around a slow one.
                     states[r0..r1]
                         .par_iter_mut()
                         .zip(blocks[r0..r1].par_iter())
-                        .with_min_len(4)
+                        .with_max_len(1)
                         .for_each(|(st, b)| update_block(st, b, dref, warm, single));
                 } else {
                     for (st, b) in states[r0..r1].iter_mut().zip(&blocks[r0..r1]) {
