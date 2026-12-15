@@ -217,21 +217,26 @@ fishpond read.
 | `thinning_factor` | int | Gibbs rounds or NUTS sweeps between recorded samples |
 | `chain_lengths` | int array | the samples of each chain, in the order they appear in `bootstraps.gz`. NUTS draws one chain. Gibbs draws 1, 2, 4 or 8 (from 50, 100 and 200 samples), each restarted from the point estimate, so mixing diagnostics must treat them as separate chains |
 | `prior_unit` | string | `transcript` or `nucleotide`: whether the base prior is per transcript or scaled by effective length (`--perNucleotidePrior`) |
-| `min_transcript_prior` | float | the smallest per-transcript prior the configuration gives (NUTS requires at least 0.5) |
+| `min_transcript_prior` | float | the smallest per-transcript prior the configuration gives (NUTS accepts a flat prior of at least 0.05 per transcript, or a varying prior of at least 0.5) |
 | `dropped_classes`, `dropped_fragments` | int | equivalence classes left out of the samples because no transcript of theirs had usable weight, and the fragments in them; written only when nonzero |
 | `nuts` | object | NUTS only: what the sampler did over the recorded sweeps (below) |
 
-`nuts` holds `warmup_sweeps` (step-size adaptation sweeps before the first
-sample) and `max_tree_depth` (the tree-depth cap: at most 2^depth leapfrog steps
-per transition), then counts over the recorded sweeps: `components` (connected
-components sampled), `direct_components` (single-transcript components, drawn
-from their Gamma posterior), `blocks`, `nuts_blocks`, `gibbs_blocks` (blocks
-updated by their exact data-augmentation conditional), `diag_metric_blocks`
-(NUTS blocks whose Laplace precision was not numerically positive definite and
-which used a diagonal metric), `transitions`, `divergences`,
-`max_tree_depth_hits`, `mean_tree_depth` and `leapfrog_steps`. Divergences and
-depth-cap hits never stop a run; more than 1% divergent transitions is also
-logged as a warning.
+The diagnostics to check are these. Counts exclude warmup.
+
+| Field | Meaning |
+| --- | --- |
+| `warmup_sweeps` | adaptation sweeps before the first recorded sweep |
+| `transitions` | NUTS transitions over the recorded sweeps |
+| `divergences` | transitions that diverged; more than 1% of `transitions` triggers a warning |
+| `max_tree_depth`, `max_tree_depth_hits` | the tree-depth cap, and how many transitions reached it |
+| `max_block_divergences`, `max_block_depth_hits` | the largest count of each in a single block, which totals can hide |
+
+No divergences and no depth hits do not establish convergence. Compare runs
+with different seeds as described in the
+[inferential replicates guide](../../guides/inferential-replicates/#posterior-sampler-engine).
+The other fields under `nuts` count the sampler's internal moves. They are
+meant for development, may change between releases, and are described in
+[the developer notes](https://github.com/COMBINE-lab/salmon/blob/develop/docs/posterior-sampler.md).
 
 ##### `diagnostics` — machine-readable run warnings
 

@@ -63,20 +63,17 @@ VBEM by default, from the same uniform start. VBEM's sparse prior zeroes some
 isoforms that are expressed but have almost no reads of their own, and it zeroes
 them again in every replicate. The replicates then called those isoforms
 certainly absent where the data could not tell, and downstream tests that trust
-the replicates reported more false discoveries than they should:
+the replicates reported more false discoveries than they should.
 
-- In simulated two-group experiments (5 vs 5 samples) on the human GENCODE
-  annotation, swish and edgeR's `catchSalmon` workflow reported up to 8% false
-  discoveries at a nominal 5% with the old replicates. With the current ones they
-  stayed at or near it (at most 5.6%) and ranked changed transcripts better. On
-  the mouse annotation the old replicates did not overshoot, and the current ones
-  still ranked better.
-- Gibbs samples (`--numGibbsSamples`) also stayed near the nominal rate, and gave
-  edgeR slightly more power than either kind of bootstrap.
-- On real data (two lung cancer cell lines, 3 replicates each, checked against
-  long-read calls on the same samples), the current replicates recovered slightly
-  more of the long-read calls than the old ones, at the same rate of calls the
-  long reads contradict.
+The current replicates improve downstream differential expression testing. In
+simulations, swish and edgeR's `catchSalmon` workflow kept close to their
+nominal false discovery rate with them, and found more of the truly changed
+transcripts than with the old replicates. On real data checked against
+long-read calls, they recovered slightly more of those calls with no increase
+in contradicted calls. Gibbs samples (`--numGibbsSamples`) also kept close to
+the nominal rate. The [developer
+notes](https://github.com/COMBINE-lab/salmon/blob/develop/docs/bootstrap-replicates.md)
+give the evaluation in full.
 
 Starting at random does not help VBEM itself. Its objective has many optima, one
 for each choice of winners among near-identical isoforms, so random starts make
@@ -87,10 +84,10 @@ The replicates' mean stays close to the point estimate, but not equal to it: an
 isoform the point estimate zeroes can carry mass in some replicates. That is the
 uncertainty they report, not a second estimate.
 
-The trade-off is absolute calibration: the 95% intervals covered the true
-counts 1–2 points less often than before in simulations. The gain is in where
-the uncertainty sits, not in overall coverage. The replicates also take about
-twice as long as before. To reproduce replicates from
+The trade-off is absolute calibration: in simulations, the 95% intervals
+covered the true counts slightly less often than before. The gain is in where
+the uncertainty sits, not in overall coverage. The replicates also take longer
+to compute. To reproduce replicates from
 salmon 2.12 or earlier, pass the hidden flag `--legacyBootstraps`.
 
 ## Posterior sampler engine
@@ -109,9 +106,11 @@ salmon quant -i salmon_index -l A \
 - **`gibbs`** (default) alternates fragment assignment and abundance updates.
   It records one draw every 16 rounds by default. Strongly overlapping
   isoforms can mix slowly, even when the total abundance of the family is stable.
-- **`nuts`** groups strongly coupled transcripts into blocks and uses the
-  No-U-Turn sampler for Hamiltonian updates. It also uses Gibbs updates and
-  direct draws for some components. It records every sweep by default.
+- **`nuts`** updates groups of strongly coupled transcripts together with the
+  No-U-Turn sampler, a Hamiltonian Monte Carlo method, and draws simple cases
+  exactly. It records every sweep by default. It can mix much faster on
+  families of near-identical isoforms. It takes extra time at the smallest
+  priors, and it can need several times the memory of Gibbs on large inputs.
 
 **Checking the draws.** A short run of either engine can underestimate
 uncertainty. For transcripts of interest, compare runs with distinct
@@ -120,24 +119,47 @@ sizes. Split each output matrix at the cumulative lengths in
 `posterior_sampler.chain_lengths` before calculating chain diagnostics.
 NUTS writes one chain per run. Inspect its divergences and depth-cap hits
 in [the sampler metadata](../../reference/output-formats/#posterior_sampler--gibbs-sample-engine).
-When comparing efficiency, use the same prior and include the elapsed time
-for all posterior work, including discarded draws.
+For interval endpoints, consider saving more than 30 draws. With only 30,
+the estimated 2.5th percentile depends on the two smallest values. If the
+downstream workflow limits the number of draws, increasing `--thinningFactor`
+runs extra sweeps between saved draws. Both choices cost time.
 
-**Prior requirement.** NUTS requires a minimum prior of 0.5 pseudo-fragments
-per transcript. The default VBEM prior for posterior sampling qualifies.
-With plain EM (`--useEM` or `--meta`) or a per-nucleotide base prior below
-0.5, keep Gibbs or choose `--gibbsPrior 0.5` or higher. Changing that prior
-changes the distribution being sampled. See [the prior settings](#prior-of-the-gibbs-samples).
+**Prior and trade-offs.** NUTS accepts any flat per-transcript prior
+(`--gibbsPrior`) of 0.05 or more. A prior that varies by
+transcript (`--perNucleotidePrior`) needs a base `--vbPrior` of at least 0.5. The
+default VBEM prior qualifies. Plain EM (`--useEM` or `--meta`) needs an
+explicit `--gibbsPrior` for NUTS.
 
-**Excluded classes.** A single-transcript class keeps its fragments even if
-its weight is zero. For other classes with fragments, salmon treats a raw
-weight sum at or below the smallest positive normal double
-(approximately 2.225 × 10⁻³⁰⁸) as unusable. It excludes these classes from
-posterior sampling, warns and records the counts in
-`posterior_sampler.dropped_classes` and `posterior_sampler.dropped_fragments`.
-The point estimator uses abundance-weighted combined weights, so the total in
-`quant.sf` can differ from the total in the samples. Negative or non-finite
-weights stop posterior sampling.
+Smaller priors put more mass near zero. They change the distribution of the
+draws even though `quant.sf` is unchanged. NUTS can mix much faster than
+Gibbs on large ambiguities, most of all at small priors, where short Gibbs
+runs often understate the uncertainty of ambiguous transcripts. Gibbs
+remains the default. No gain in differential expression power is
+established.
+
+**Comparing downstream results.** Switching samplers can change which
+transcripts pass an expression filter, even when `quant.sf` is identical. Some
+edgeR workflows divide counts by the inferential overdispersion before
+filtering, so a run that reports less uncertainty lets more transcripts
+through. More discoveries therefore do not mean better draws. To compare
+samplers on the same transcripts, choose the filter from the common `NumReads`
+values (for example `edgeR::filterByExpr` on the point counts).
+
+A short run can miss substantial uncertainty even with no divergences. In
+particular, a short chain can stay on one side of a split between
+near-identical transcripts, reporting their total well but their shares too
+confidently, with no warning in the diagnostics. Check the [sampler diagnostics](../../reference/output-formats/) and compare
+runs with different seeds and more draws when assignments matter. Persistent
+disagreement or very narrow intervals in highly ambiguous groups deserve
+investigation. These draws describe fitted abundance uncertainty conditional
+on the observed equivalence classes. They do not include uncertainty about
+the reference or how reads were mapped.
+
+**Excluded classes.** Rarely, an equivalence class has fragments but
+effectively zero weight on every transcript it contains. salmon leaves such
+classes out of the samples. It warns and records them in
+`posterior_sampler.dropped_classes` and `posterior_sampler.dropped_fragments`,
+so the total in the samples can be slightly lower than in `quant.sf`.
 
 ## Prior of the Gibbs samples
 
@@ -155,10 +177,7 @@ the optimizer:
 
 `--gibbsPrior <F>` replaces that with a flat `F` per transcript, whatever the
 optimizer.
-An explicit `--gibbsPrior` of 2^53 (about 9e15) or more is an error, even
-when no samples are requested. The sampler also checks the effective prior
-on each active transcript after length scaling. At that scale double precision
-cannot reliably distinguish successive integer counts.
+Values of 2^53 (about 9 × 10¹⁵) or more are rejected.
 
 **The trade-off.** The prior matters mostly where the reads cannot tell
 transcripts apart. Suppose a transcript has `u` unique fragments and a sibling
@@ -186,7 +205,7 @@ the default becomes. `meta_info.json` records the prior each run used.
 
 `--gibbsPrior` can also set the same prior under
 `--useEM` as under VBEM, or allow `--posteriorSampler nuts` under `--useEM`
-(which needs 0.5 or more):
+with an explicit prior.
 
 ```sh
 salmon quant -i salmon_index -l A -1 r1.fq.gz -2 r2.fq.gz -p 16 \
