@@ -1853,7 +1853,7 @@ dependencies = [
  "noodles-core",
  "noodles-gff",
  "noodles-gtf",
- "noodles-sam",
+ "noodles-sam 0.93.0",
 ]
 
 [[package]]
@@ -1867,8 +1867,8 @@ dependencies = [
  "memchr",
  "noodles-bgzf 0.52.0",
  "noodles-core",
- "noodles-csi",
- "noodles-sam",
+ "noodles-csi 0.62.0",
+ "noodles-sam 0.93.0",
 ]
 
 [[package]]
@@ -1919,6 +1919,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "noodles-csi"
+version = "0.64.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6129f02066db9e040dfb87ebda0ccb5eef3d9f56ba3e54de87045061c695b8b"
+dependencies = [
+ "bit-vec",
+ "bstr",
+ "indexmap",
+ "noodles-bgzf 0.54.0",
+ "noodles-core",
+]
+
+[[package]]
 name = "noodles-gff"
 version = "0.63.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1929,7 +1942,7 @@ dependencies = [
  "lexical-core",
  "noodles-bgzf 0.52.0",
  "noodles-core",
- "noodles-csi",
+ "noodles-csi 0.62.0",
  "percent-encoding",
 ]
 
@@ -1944,7 +1957,7 @@ dependencies = [
  "lexical-core",
  "noodles-bgzf 0.52.0",
  "noodles-core",
- "noodles-csi",
+ "noodles-csi 0.62.0",
  "noodles-gff",
 ]
 
@@ -1961,7 +1974,23 @@ dependencies = [
  "memchr",
  "noodles-bgzf 0.52.0",
  "noodles-core",
- "noodles-csi",
+ "noodles-csi 0.62.0",
+]
+
+[[package]]
+name = "noodles-sam"
+version = "0.95.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35e1ba513b621040cae026074e3d13183cd864c4c21872e9e107d0daf39a0d8c"
+dependencies = [
+ "bitflags",
+ "bstr",
+ "indexmap",
+ "lexical-core",
+ "memchr",
+ "noodles-bgzf 0.54.0",
+ "noodles-core",
+ "noodles-csi 0.64.0",
 ]
 
 [[package]]
@@ -2598,7 +2627,7 @@ dependencies = [
  "libradicl",
  "noodles-bam",
  "noodles-bgzf 0.54.0",
- "noodles-sam",
+ "noodles-sam 0.95.0",
  "rayon",
  "salmon-core",
  "salmon-eqclass",
@@ -2621,7 +2650,7 @@ dependencies = [
  "indicatif",
  "mimalloc",
  "noodles-bam",
- "noodles-sam",
+ "noodles-sam 0.95.0",
  "piscem-rs",
  "rayon",
  "salmon-align",
@@ -2735,7 +2764,7 @@ dependencies = [
  "libradicl",
  "noodles-bam",
  "noodles-bgzf 0.54.0",
- "noodles-sam",
+ "noodles-sam 0.95.0",
  "paraseq",
  "piscem-rs",
  "rapidgzip-core",
