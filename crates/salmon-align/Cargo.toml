@@ -16,7 +16,7 @@ salmon-model = { workspace = true }
 salmon-rad = { workspace = true }
 libradicl = { workspace = true }
 crossbeam-queue = "0.3"
-noodles-bam = "0.98"
+noodles-bam = "0.100"
 noodles-sam = "0.93"
 noodles-bgzf = "0.54"
 # Genome-alignment projection (spliced genome BAM -> transcriptome coords). Its
