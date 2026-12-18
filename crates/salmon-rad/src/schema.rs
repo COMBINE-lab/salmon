@@ -94,6 +94,9 @@ pub fn build_prelude(
         (crate::NUM_BELOW_THRESH_VM_TAG, TagValue::U64(0)),
         (crate::NUM_DECOY_FRAGMENTS_TAG, TagValue::U64(0)),
     ];
+    if !is_paired {
+        file_tag_values.push((crate::SE_PRIOR_EXPLICIT_TAG, TagValue::U8(u8::MAX)));
+    }
     // Index identity, known before the first record, so written outright rather
     // than reserved. Omitted entirely when the producer has no index (a BAM-derived
     // RAD), because an absent tag says "unknown" and an empty string does not.

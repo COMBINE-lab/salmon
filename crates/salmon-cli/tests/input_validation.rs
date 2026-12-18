@@ -1368,3 +1368,470 @@ fn index_refuses_its_own_cleaned_fasta_and_cleans_up_on_failure() {
     assert!(!o.status.success());
     assert!(!out.join("cleaned_refs.fa").exists());
 }
+
+#[test]
+fn a_table_collision_fails_before_either_table_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path();
+    let first = out.join("quant.sf");
+    let second = out.join("quant.genes.sf");
+    std::fs::write(&first, "previous").unwrap();
+    std::fs::write(&second, "input").unwrap();
+    let check = |input: &Path| {
+        let o = run(&[
+            os("quant"),
+            os("--rad"),
+            input.as_os_str(),
+            os("-o"),
+            out.as_os_str(),
+        ]);
+        assert!(!o.status.success());
+        assert!(String::from_utf8_lossy(&o.stderr).contains("conflicts with the output table"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"previous");
+        assert_eq!(std::fs::read(&second).unwrap(), b"input");
+    };
+    check(&second);
+    #[cfg(unix)]
+    {
+        let link = out.join("alias.rad");
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        check(&link);
+    }
+}
+
+#[test]
+fn failed_supporting_outputs_do_not_publish_new_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = fixture(dir.path());
+    for (name, blocked) in [("cmd", "cmd_info.json"), ("boot", "aux_info/bootstrap")] {
+        let out = dir.path().join(name);
+        std::fs::create_dir_all(out.join("aux_info")).unwrap();
+        if name == "cmd" {
+            std::fs::create_dir(out.join(blocked)).unwrap();
+        } else {
+            std::fs::write(out.join(blocked), "occupied").unwrap();
+        }
+        let o = run(&[
+            os("quant"),
+            os("-i"),
+            fx.index.as_os_str(),
+            os("-l"),
+            os("U"),
+            os("-r"),
+            fx.se.as_os_str(),
+            os("-p"),
+            os("1"),
+            os("-o"),
+            out.as_os_str(),
+            os("--numBootstraps"),
+            os("2"),
+        ]);
+        assert!(!o.status.success());
+        assert!(!out.join("aux_info/meta_info.json").exists());
+        assert_eq!(out.join("quant.sf").is_file(), name == "boot");
+    }
+}
+
+#[test]
+fn output_collisions_are_detected_before_creating_missing_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let out = root.join("new").join("..");
+    for file in [
+        "quant.sf",
+        "quant.genes.sf",
+        "cmd_info.json",
+        "lib_format_counts.json",
+        "aux_info/meta_info.json",
+    ] {
+        let input = root.join(file);
+        std::fs::create_dir_all(input.parent().unwrap()).unwrap();
+        std::fs::write(&input, b"preserve").unwrap();
+        for (rad, dest) in [(&input, &out), (&out.join(file), &root.to_path_buf())] {
+            let o = run(&[
+                os("quant"),
+                os("--rad"),
+                rad.as_os_str(),
+                os("-o"),
+                dest.as_os_str(),
+            ]);
+            assert!(!o.status.success());
+            assert!(String::from_utf8_lossy(&o.stderr).contains("conflicts with the output"));
+            assert_eq!(std::fs::read(&input).unwrap(), b"preserve");
+        }
+    }
+    assert!(!root.join("new").exists());
+}
+
+/// An input inside a subdirectory salmon owns would be replaced by that run's
+/// own output after it was read (`aux_info/fld.gz`, the log, …): rejected up
+/// front, directly and through a symlinked directory, with the file intact.
+/// A file at the top of the output directory is still a valid input.
+#[test]
+fn inputs_inside_owned_output_subdirectories_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    for file in [
+        "aux_info/fld.gz",
+        "aux_info/bootstrap/bootstraps.gz",
+        "logs/salmon_quant.log",
+        "libParams/flenDist.txt",
+    ] {
+        let input = out.join(file);
+        std::fs::create_dir_all(input.parent().unwrap()).unwrap();
+        std::fs::write(&input, b"preserve").unwrap();
+        let mut spellings = vec![input.clone()];
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("alias");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&out, &link).unwrap();
+            spellings.push(link.join(file));
+        }
+        for rad in spellings {
+            let o = run(&[
+                os("quant"),
+                os("--rad"),
+                rad.as_os_str(),
+                os("-o"),
+                out.as_os_str(),
+            ]);
+            assert!(!o.status.success());
+            assert!(
+                String::from_utf8_lossy(&o.stderr).contains("fills with its own output files"),
+                "{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            assert_eq!(std::fs::read(&input).unwrap(), b"preserve");
+        }
+    }
+    // Not a collision: the same check lets a top-level file through (the run
+    // then fails on its content, which is not a RAD).
+    let top = out.join("kept.rad");
+    std::fs::write(&top, b"not a rad").unwrap();
+    let o = run(&[
+        os("quant"),
+        os("--rad"),
+        top.as_os_str(),
+        os("-o"),
+        out.as_os_str(),
+    ]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !err.contains("conflicts with") && !err.contains("fills with its own"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&top).unwrap(), b"not a rad");
+}
+
+#[test]
+fn named_inputs_and_outputs_must_survive_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sam = root.join("intermediate_alignments.rad");
+    let bias = root.join("bias_models.txt");
+    let output = root.join("separate");
+    for p in [&sam, &bias] {
+        std::fs::write(p, b"original").unwrap();
+    }
+    for options in [
+        vec![os("-a"), sam.as_os_str(), os("--keepRad")],
+        vec![os("-a"), sam.as_os_str(), os("--skipQuant")],
+        vec![os("-a"), sam.as_os_str(), os("--writeRad"), sam.as_os_str()],
+        vec![os("--rad"), bias.as_os_str(), os("--dumpBiasModels")],
+        vec![
+            os("-i"),
+            os("missing"),
+            os("-r"),
+            sam.as_os_str(),
+            os("--writeMappings"),
+            sam.as_os_str(),
+        ],
+        vec![
+            os("-i"),
+            os("missing"),
+            os("-r"),
+            sam.as_os_str(),
+            os("--writeBam"),
+            output.as_os_str(),
+            os("--writeRad"),
+            output.as_os_str(),
+        ],
+    ] {
+        let mut args = vec![os("quant"), os("-o"), root.as_os_str()];
+        args.extend(options);
+        let o = run(&args);
+        assert!(!o.status.success());
+        let msg = String::from_utf8_lossy(&o.stderr);
+        assert!(msg.contains("conflicts with the output"), "{msg}");
+        for p in [&sam, &bias] {
+            assert_eq!(std::fs::read(p).unwrap(), b"original");
+        }
+    }
+}
+
+/// Every file a run publishes replaces its directory entry; none is opened
+/// in place. So a link left at any output name (to an input, to another
+/// result, to anything) cannot redirect a write: the target keeps its bytes
+/// and the run still produces a regular file there. The file list comes from
+/// a real run with the optional outputs on, so a writer added later is
+/// covered without editing this test.
+#[cfg(unix)]
+#[test]
+fn links_at_output_names_never_redirect_a_write() {
+    fn files(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.push(p.strip_prefix(root).unwrap().to_path_buf());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fx = fixture(dir.path());
+    let genes = dir.path().join("genes.tsv");
+    std::fs::write(&genes, "txA\tgeneA\n").unwrap();
+    let quant = |out: &Path| {
+        let o = run(&[
+            os("quant"),
+            os("-i"),
+            fx.index.as_os_str(),
+            os("-l"),
+            os("A"),
+            os("-1"),
+            fx.r1.as_os_str(),
+            os("-2"),
+            fx.r2.as_os_str(),
+            os("-p"),
+            os("2"),
+            os("--seqBias"),
+            os("--gcBias"),
+            os("--posBias"),
+            os("--dumpBiasModels"),
+            os("--dumpEq"),
+            os("--writeUnmappedNames"),
+            os("--keepRad"),
+            os("--numBootstraps"),
+            os("2"),
+            os("-g"),
+            genes.as_os_str(),
+            os("-o"),
+            out.as_os_str(),
+        ]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    let reference = dir.path().join("reference");
+    quant(&reference);
+    let names = files(&reference);
+    for expected in [
+        "quant.sf",
+        "quant.genes.sf",
+        "cmd_info.json",
+        "lib_format_counts.json",
+        "bias_models.txt",
+        "intermediate_mappings.rad",
+        "logs/salmon_quant.log",
+        "libParams/flenDist.txt",
+        "aux_info/meta_info.json",
+        "aux_info/fld.gz",
+        "aux_info/ambig_info.tsv",
+        "aux_info/eq_classes.txt.gz",
+        "aux_info/unmapped_names.txt",
+        "aux_info/genemap_unmatched_txps.json",
+        "aux_info/bootstrap/bootstraps.gz",
+        "aux_info/bootstrap/names.tsv.gz",
+        "aux_info/obs_gc.gz",
+        "aux_info/exp5_pos.gz",
+        "aux_info/obs5_seq.gz",
+    ] {
+        assert!(
+            names.iter().any(|n| n == Path::new(expected)),
+            "the reference run did not write {expected}: {names:?}"
+        );
+    }
+    for hard in [false, true] {
+        // One run per link kind, with a link at every output name at once.
+        let out = dir.path().join(if hard { "hard" } else { "soft" });
+        let keep = dir
+            .path()
+            .join(if hard { "keep-hard" } else { "keep-soft" });
+        std::fs::create_dir(&keep).unwrap();
+        for (i, name) in names.iter().enumerate() {
+            let target = keep.join(i.to_string());
+            std::fs::write(&target, b"keep").unwrap();
+            let link = out.join(name);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            if hard {
+                std::fs::hard_link(&target, &link).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+            }
+        }
+        quant(&out);
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(
+                std::fs::read(keep.join(i.to_string())).unwrap(),
+                b"keep",
+                "the write to {} went through a {} link",
+                name.display(),
+                if hard { "hard" } else { "symbolic" }
+            );
+            let meta = out.join(name).symlink_metadata().unwrap();
+            assert!(meta.is_file(), "{} is not a regular file", name.display());
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(meta.nlink(), 1, "{} is still a hard link", name.display());
+        }
+        assert_eq!(files(&out), names);
+    }
+    // A log link to this run's own future table must not corrupt the table.
+    let out = dir.path().join("cross");
+    std::fs::create_dir_all(out.join("logs")).unwrap();
+    std::os::unix::fs::symlink(out.join("quant.sf"), out.join("logs/salmon_quant.log")).unwrap();
+    quant(&out);
+    let table = std::fs::read_to_string(out.join("quant.sf")).unwrap();
+    assert!(table.starts_with("Name\tLength"), "{table}");
+    assert_eq!(
+        std::fs::read(out.join("quant.sf")).unwrap(),
+        std::fs::read(reference.join("quant.sf")).unwrap()
+    );
+}
+
+#[test]
+fn a_side_output_cannot_replace_an_index_component() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fx = fixture(tmp.path());
+    let out = tmp.path().join("result");
+    for name in ["info.json", "refseq.bin", "index.ssi", "index.ssi.mphf"] {
+        let input = fx.index.join(name);
+        let original = std::fs::read(&input).unwrap();
+        let result = run(&[
+            os("quant"),
+            os("-i"),
+            fx.index.as_os_str(),
+            os("-r"),
+            fx.se.as_os_str(),
+            os("-o"),
+            out.as_os_str(),
+            os("--writeRad"),
+            input.as_os_str(),
+        ]);
+        let msg = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && msg.contains("conflicts with the output"),
+            "{msg}"
+        );
+        assert_eq!(std::fs::read(input).unwrap(), original);
+        assert!(!out.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_input_cannot_depend_on_a_link_that_will_be_replaced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let out = dir.join("out");
+    std::fs::create_dir_all(out.join("aux_info")).unwrap();
+    let external = dir.join("saved");
+    std::fs::write(&external, b"unchanged").unwrap();
+    std::os::unix::fs::symlink("../../saved", out.join("aux_info/fld.gz")).unwrap();
+    let alias = dir.join("input.rad");
+    std::os::unix::fs::symlink("out/aux_info/fld.gz", &alias).unwrap();
+    let result = run(&[
+        os("quant"),
+        os("--rad"),
+        alias.as_os_str(),
+        os("-o"),
+        out.as_os_str(),
+    ]);
+    let msg = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !result.status.success() && msg.contains("is inside"),
+        "{msg}"
+    );
+    assert_eq!(std::fs::read(alias).unwrap(), b"unchanged");
+}
+
+#[cfg(unix)]
+#[test]
+fn mapping_output_cannot_take_a_rad_staging_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    for suffix in ["", ".1", ".64"] {
+        let result=Command::new("sh").current_dir(tmp.path())
+            .args(["-c",r#"exec "$1" quant -i absent -r reads -o out --skipQuant --writeRad result --writeMappings "result.partial-$$$2""#,
+                "test",SALMON,suffix]).output().unwrap();
+        let msg = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && msg.contains("RAD staging path"),
+            "{msg}"
+        );
+        assert!(!tmp.path().join("out").exists());
+    }
+}
+
+/// `index_artifacts` is a list of names, so it can fall behind the index
+/// builder. Every file a fresh index holds must be on it.
+#[test]
+fn every_index_file_is_a_protected_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fx = fixture(tmp.path());
+    let listed = salmon_index::index_artifacts(&fx.index);
+    let mut seen = 0;
+    for e in std::fs::read_dir(&fx.index).unwrap() {
+        let p = e.unwrap().path();
+        assert!(p.is_file(), "{} is not a file", p.display());
+        assert!(listed.contains(&p), "{} is not protected", p.display());
+        seen += 1;
+    }
+    assert!(seen >= 8, "the index holds only {seen} files");
+}
+
+#[cfg(unix)]
+#[test]
+fn rad_output_cannot_take_a_mapping_staging_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    for suffix in ["", ".1", ".64"] {
+        let rad = format!("m.sam.partial{suffix}");
+        let result = Command::new(SALMON)
+            .current_dir(tmp.path())
+            .args(["quant", "-i", "absent", "-r", "reads", "-o", "out"])
+            .args(["--writeMappings", "m.sam", "--writeRad", &rad])
+            .output()
+            .unwrap();
+        let msg = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && msg.contains("mapping staging path"),
+            "{msg}"
+        );
+        assert!(!tmp.path().join("out").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reject_a_dangling_output_directory_before_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path();
+    let table = out.join("quant.sf");
+    std::fs::write(&table, "previous").unwrap();
+    std::os::unix::fs::symlink("aux_info", out.join("logs")).unwrap();
+    let result = run(&[
+        os("quant"),
+        os("--rad"),
+        os("absent.rad"),
+        os("-o"),
+        out.as_os_str(),
+    ]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("cannot resolve output directory"));
+    assert!(!out.join("aux_info").exists());
+    assert_eq!(std::fs::read(table).unwrap(), b"previous");
+}

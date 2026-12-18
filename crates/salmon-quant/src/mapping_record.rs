@@ -128,7 +128,7 @@ pub fn header_text(salmon: &SalmonIndex, command: &str) -> String {
     let _ = writeln!(
         text,
         "@PG\tID:salmon\tPN:salmon\tVN:{}\tCL:{}",
-        crate::output::SALMON_VERSION,
+        salmon_align::output::SALMON_VERSION,
         command
     );
     text

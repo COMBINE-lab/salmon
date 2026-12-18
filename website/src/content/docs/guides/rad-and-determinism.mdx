@@ -96,6 +96,18 @@ inherits *the writing run's* prior, and salmon reports `frag_length_source` as
 your own values to apply, pass `--fldPolicy prior` (`derive` has nothing to
 derive from here).
 
+The RAD also records whether that prior was supplied (`--fldMean` or `--fldSD`
+on the writing run) or was salmon's default, in the file tag
+`se_prior_explicit`. It matters because a default prior is
+[widened](#deterministic-quantification-the-default) for the single-end length
+term and a supplied one is used as given. Reading the RAD back takes that
+decision from the file, so the replay matches the writing run without repeating
+its flags. All three producers record it: reads, `-a` and genome projection.
+
+RADs written before 2.14.0 do not carry the tag. For those, salmon falls back to
+the replay command: the baked prior is widened unless the replay itself passes
+`--fldMean` or `--fldSD`.
+
 ### piscem interoperability
 
 A RAD produced by `piscem map-bulk` quantifies directly:
@@ -153,7 +165,9 @@ ignored. Coming from `--online`, three differences are worth knowing:
 - **Single-end reads without `--fldMean`/`--fldSD`** use a widened version of
   the default fragment-length prior for the single-end length term, which is
   more robust when the default is wrong. If you know the library's
-  fragment-length distribution, pass it and it is used as given.
+  fragment-length distribution, pass it and it is used as given. This holds for
+  reads and, since 2.14.0, for single-end alignment input (`-a`), which
+  earlier versions widened even when the flags were given.
 
 The determinism comes from making the computation itself order-independent rather
 than sorting records:

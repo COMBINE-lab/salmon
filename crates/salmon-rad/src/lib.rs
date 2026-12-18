@@ -182,6 +182,9 @@ pub const BAKED_FLAGS_TAG: &str = "baked_flags";
 /// `[0, fld_len)`, baked at write time so a reader can quantify in a single pass
 /// with exact FLD parity instead of deriving it.
 pub const FRAG_LENGTH_DIST_TAG: &str = "frag_length_dist";
+/// Origin of a single-end baked prior: 0 = built-in, 1 = supplied mean or SD,
+/// other or absent = unknown.
+pub const SE_PRIOR_EXPLICIT_TAG: &str = "se_prior_explicit";
 /// File-tag name: initial per-reference abundance estimates (one `f64` each),
 /// baked when the write run quantified; a prior for future bias-aware requant.
 pub const INITIAL_ABUNDANCES_TAG: &str = "initial_abundances";
@@ -521,15 +524,9 @@ impl RadHit {
             is_fw,
             mate_fw: paired && mate_fw,
             pos: pos as u32,
-            frag_len: if paired {
-                // Saturate rather than wrap: an absurd fragment length must not
-                // silently become a small one.
-                fragment_len.clamp(0, u16::MAX as i32) as u16
-            } else {
-                // MAX - 1 so a real read length can never be mistaken for the
-                // "unpaired" sentinel.
-                read_len.clamp(0, (u16::MAX - 1) as i32) as u16
-            },
+            // Reserve the sentinel for records with no length information.
+            frag_len: (if paired { fragment_len } else { read_len })
+                .clamp(0, i32::from(FRAG_LEN_UNPAIRED - 1)) as u16,
             score,
         }
     }
@@ -708,11 +705,15 @@ mod tests {
         // is not shortened.
         let o = RadHit::for_placement(5, true, false, -4, false, 0, 100, 7);
         assert_eq!((o.pos, o.frag_len), (0, 100));
-        // Clamps: fragment length saturates at u16::MAX; orphan read length at MAX-1.
-        assert_eq!(
-            RadHit::for_placement(0, true, false, 0, true, 1 << 20, 0, 0).frag_len,
-            u16::MAX
-        );
+        for (length, expected) in [
+            (65_533, 65_533),
+            (65_534, 65_534),
+            (65_535, 65_534),
+            (1 << 20, 65_534),
+        ] {
+            let hit = RadHit::for_placement(0, true, false, 0, true, length, 0, 0);
+            assert_eq!(hit.frag_len, expected);
+        }
         assert_eq!(
             RadHit::for_placement(0, true, false, 0, false, 0, 1 << 20, 0).frag_len,
             u16::MAX - 1

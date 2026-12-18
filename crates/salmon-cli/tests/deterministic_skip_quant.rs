@@ -93,6 +93,26 @@ fn skip_quant_under_deterministic_maps_and_stops() {
         out
     };
 
+    // A directory in place of the requested deliverable forces the
+    // final rename to fail. There must be no new mapping summary.
+    let blocked = dir.path().join("blocked");
+    std::fs::create_dir_all(blocked.join("intermediate_mappings.rad")).unwrap();
+    let failure = Command::new(SALMON)
+        .args(["quant", "-i"])
+        .arg(&index)
+        .args(["-l", "A", "-1"])
+        .arg(&r1)
+        .arg("-2")
+        .arg(&r2)
+        .args(["-p", "2", "-o"])
+        .arg(&blocked)
+        .arg("--skipQuant")
+        .output()
+        .unwrap();
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("publishing RAD"));
+    assert!(!blocked.join("aux_info/meta_info.json").exists());
+
     let full = run("full", false, None);
     assert!(
         full.join("quant.sf").is_file(),
@@ -338,4 +358,38 @@ fn skip_quant_in_default_reads_mode_says_the_gene_map_is_skipped() {
         err.contains("gene-level aggregation (-g) skipped"),
         "-g must not be dropped silently:\n{err}"
     );
+}
+
+#[test]
+fn rerun_preserves_previous_rad_and_unrelated_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let sam = write_sam(dir.path());
+    let out = dir.path().join("out");
+    let run = |input: &Path, extra: &[&str]| {
+        Command::new(SALMON)
+            .args(["quant", "-p", "1", "-l", "IU", "-a"])
+            .arg(input)
+            .arg("-o")
+            .arg(&out)
+            .args(extra)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(run(&sam, &["--skipQuant"]));
+    let deliverable = out.join("intermediate_alignments.rad");
+    let bytes = std::fs::read(&deliverable).unwrap();
+    let notes = out.join("intermediate_alignments.rad.partial-notes");
+    std::fs::write(&notes, "other").unwrap();
+    assert!(!run(&dir.path().join("missing.sam"), &["--skipQuant"]));
+    assert_eq!(std::fs::read(&deliverable).unwrap(), bytes);
+    assert_eq!(std::fs::read(&notes).unwrap(), b"other");
+    assert!(run(&sam, &[]));
+    assert_eq!(std::fs::read(&deliverable).unwrap(), bytes);
+    assert!(!std::fs::read_dir(&out).unwrap().any(|e| e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("intermediate_rad.staging-")));
 }

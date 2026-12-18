@@ -19,7 +19,7 @@
 //! Quantifies from a RAD file of mappings instead of FASTQ/BAM, taking a path
 //! analogous to alignment mode: each fragment's placements are turned into a
 //! weighted equivalence class, then the shared inference (EM/VBEM + bootstrap/
-//! Gibbs) and output (`write_outputs`) run exactly as for BAM input.
+//! Gibbs) and output (`output::write_quant_outputs`) run exactly as for BAM input.
 //!
 //! Accepts:
 //!   * **piscem `map-bulk`** RAD (`bulk_with_pos`) — sketch-style, no scores, all
@@ -82,8 +82,8 @@ use salmon_model::{
 use salmon_rad::{RadInputProfile, SalmonBulkRecord};
 
 use crate::{
-    asctime_now, logsumexp, logsumexp_iter, logsumexp_one, AlignQuantOptions, AlignQuantResult,
-    ExplicitFldArgs, FldPolicy,
+    asctime_now, logsumexp, logsumexp_iter, logsumexp_one, AlignQuantResult, ExplicitFldArgs,
+    FldPolicy, InferenceOptions, QuantRun, RunInput,
 };
 
 /// Floor for abundances feeding the bias-collection posterior (avoid `ln(0)`).
@@ -119,6 +119,74 @@ trait RadFragment {
     /// once per fragment, so a per-record `Vec` was a malloc/free pair per
     /// fragment for nothing.
     fn placements_into(&self, out: &mut Vec<RadPlacement>);
+}
+
+/// Summarise a posterior-sampling run in the log. For NUTS: what the blocks
+/// did and the transitions' health. Divergences and depth-cap hits never stop
+/// the run; they are reported here and in `meta_info.json`, with a warning
+/// when divergences are frequent enough to question the samples.
+fn log_sampler_report(r: &salmon_infer::SamplerReport) {
+    if r.dropped_classes > 0 {
+        tracing::warn!(
+            "posterior samples: {} fragments in {} equivalence classes have no usable weight \
+             for any of their transcripts and are left out of the samples",
+            r.dropped_fragments,
+            r.dropped_classes
+        );
+    }
+    let Some(n) = &r.nuts else {
+        return;
+    };
+    tracing::info!(
+        "NUTS posterior sampler: {} samples (thinning {}) over {} components ({} drawn \
+         directly); {} blocks ({} NUTS, {} conditional Gibbs); {} transitions, mean \
+         tree depth {:.2}, {} divergent (maximum {} in a block), {} at the depth cap",
+        r.num_samples,
+        r.thinning,
+        n.components,
+        n.direct_components + n.dirichlet_components + n.exact_pair_components,
+        n.blocks,
+        n.nuts_blocks,
+        n.gibbs_blocks,
+        n.transitions,
+        n.mean_tree_depth(),
+        n.divergences,
+        n.max_block_divergences,
+        n.max_depth_hits
+    );
+    if n.compressed_blocks + n.tangent_blocks + n.exact_scalar_blocks > 0 {
+        tracing::info!(
+            "NUTS uses {} blocks with compressed coordinates. The Gibbs count includes {} tangent blocks and {} exact singletons. {} sparse blocks took {} extra NUTS transitions. \
+             Tried {} pair moves and scheduled {} triplet and {} quartet moves. Accepted {} of {} scheduled joint proposals.",
+            n.compressed_blocks,
+            n.tangent_blocks,
+            n.exact_scalar_blocks,
+            n.repeated_blocks,
+            n.extra_transitions,
+            n.pair_proposals,
+            n.triplet_proposals,
+            n.quartet_proposals,
+            n.exchange_acceptances,
+            n.exchange_proposals
+        );
+    }
+    let fallback = n.diag_metric_blocks;
+    if fallback > 0 {
+        tracing::debug!(
+            "NUTS: {} blocks had a Laplace precision that was not numerically positive \
+             definite and used the diagonal metric",
+            fallback
+        );
+    }
+    if n.divergences * 100 > n.transitions {
+        tracing::warn!(
+            "NUTS: {} of {} transitions diverged (more than 1%); the affected blocks may be \
+             under-explored. Consider the default Gibbs sampler (--posteriorSampler gibbs) \
+             for this sample.",
+            n.divergences,
+            n.transitions
+        );
+    }
 }
 
 fn mapping_type_to_status(frag_type: u8) -> MateStatus {
@@ -1055,9 +1123,9 @@ struct RadTallies {
     orphans: AtomicU64,
     /// records judged against a known expected format with at least one
     /// strand-compatible placement / with none (#1130). Feed
-    /// `lib_format_counts.json`, so a requant — including phase 2 of
-    /// `--deterministic`, which rewrites that file into the final output
-    /// directory — reports measured values rather than a hardcoded 1.0.
+    /// `lib_format_counts.json`, so a requant — which is the pass that writes
+    /// that file for every quantified run — reports measured values rather
+    /// than a hardcoded 1.0.
     frags_compat: AtomicU64,
     frags_incompat: AtomicU64,
     /// per-observed-format fragment counts (`counts[format_id]`): one count per
@@ -1862,12 +1930,24 @@ where
 // Entry point
 // ---------------------------------------------------------------------------
 
+/// The RNG seed for one kind of inference replicate: its fixed `base` with the
+/// user's `--seed` mixed in. Seed 0 gives `base` itself, so runs without
+/// `--seed` draw exactly what salmon always has; distinct seeds give distinct,
+/// well-separated bases.
+fn replicate_seed(base: u64, seed: u64) -> u64 {
+    base.wrapping_add(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
 /// Quantify from a RAD file.
 ///
 /// Phase 2 of every default path, not just `salmon quant --rad` — see the module
 /// docs before writing a diagnostic that names an input flag.
-pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQuantResult> {
-    let start_time = opts.external_start_time.clone().unwrap_or_else(asctime_now);
+pub fn quantify_rad(
+    opts: &InferenceOptions,
+    run: &QuantRun,
+    rad_path: &Path,
+) -> Result<AlignQuantResult> {
+    let start_time = run.external_start_time.clone().unwrap_or_else(asctime_now);
     let run_timer = std::time::Instant::now();
     let mut timer = PhaseTimer::new();
 
@@ -1888,7 +1968,7 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
     let bias_on =
         (opts.seq_bias || opts.gc_bias || opts.pos_bias) && opts.length_correction().is_effective();
     let needs_ref_bytes = bias_on && (opts.seq_bias || opts.gc_bias);
-    if needs_ref_bytes && opts.ref_seqs.is_none() && opts.transcripts.is_none() {
+    if needs_ref_bytes && run.ref_seqs.is_none() && run.input.targets().is_none() {
         let mut requested = Vec::new();
         if opts.seq_bias {
             requested.push("--seqBias");
@@ -2021,7 +2101,12 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
             FragLengthSource::RadBaked
         };
         tracing::info!("using fragment-length distribution baked in the RAD header");
-        warn_baked_fld_overrides(&opts.explicit_fld_args, &baked, source);
+        // Only a RAD the user supplied can make their flags ineffective this
+        // way: every other driver baked this distribution itself, moments
+        // ago, from those very flags.
+        if matches!(run.input, RunInput::Rad { .. }) {
+            warn_baked_fld_overrides(&opts.explicit_fld_args, &baked, source);
+        }
         (baked, source)
     } else if derive_fld_pass {
         let (f, detected) = match profile {
@@ -2093,8 +2178,19 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
     // from the user, here or in the mapping run that baked it), widen it to an
     // SD of at least `SE_DEFAULT_PRIOR_MIN_CV` x mean: the default is a guess
     // about this library, and the bound is only as good as its lower tail.
+    // For a baked single-end prior, use its producer's decision when known.
+    // Older files have no origin tag and retain the command-line fallback.
+    let baked_origin = if fld_source == FragLengthSource::RadBakedPrior {
+        match file_tag_map.get(salmon_rad::SE_PRIOR_EXPLICIT_TAG) {
+            Some(libradicl::rad_types::TagValue::U8(0)) => Some(false),
+            Some(libradicl::rad_types::TagValue::U8(1)) => Some(true),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let user_prior =
-        opts.fld_prior_user_supplied || opts.explicit_fld_args.mean || opts.explicit_fld_args.sd;
+        baked_origin.unwrap_or(opts.explicit_fld_args.mean || opts.explicit_fld_args.sd);
     let default_prior_only = matches!(
         fld_source,
         FragLengthSource::Prior | FragLengthSource::RadBakedPrior
@@ -2102,11 +2198,20 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
     let se_cmf: Vec<f64> = if default_prior_only {
         let (mean, sd) = (fld.mean(), fld.sd());
         let wide_sd = sd.max(SE_DEFAULT_PRIOR_MIN_CV * mean);
+        let advice = if baked_origin.is_some() && matches!(run.input, RunInput::Rad { .. }) {
+            "pass --fldPolicy prior with --fldMean/--fldSD to replace the baked distribution"
+        } else {
+            "pass --fldMean/--fldSD to use a known distribution as given"
+        };
         tracing::info!(
-            "single-end fragment-length term: default prior widened to mean={mean:.1}, \
-             sd={wide_sd:.1} (pass --fldMean/--fldSD to use a known distribution as given)"
+            "single-end fragment-length term: default prior widened to mean={mean:.1}, sd={wide_sd:.1} ({advice})"
         );
-        let mut wide = FragmentLengthDistribution::new(1.0, opts.fld_max, mean, wide_sd, 4, 0.5, 1);
+        let max = if baked_origin.is_some() {
+            pmf.len() - 1
+        } else {
+            opts.fld_max
+        };
+        let mut wide = FragmentLengthDistribution::new(1.0, max, mean, wide_sd, 4, 0.5, 1);
         wide.cache();
         (0..pmf.len()).map(|l| wide.cmf(l)).collect()
     } else {
@@ -2148,8 +2253,8 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
     use std::borrow::Cow;
     let ref_bytes: Cow<'_, salmon_core::RefSeqs> = if !needs_ref_bytes {
         Cow::Owned(salmon_core::RefSeqs::default())
-    } else if let Some(rs) = &opts.ref_seqs {
-        // Sequences supplied directly (e.g. by `--deterministic`, from the index).
+    } else if let Some(rs) = &run.ref_seqs {
+        // Sequences supplied directly (e.g. by the reads driver, from the index).
         // They are in transcript-id order, which is the RAD ref-name order.
         anyhow::ensure!(
             rs.len() == names.len(),
@@ -2160,7 +2265,7 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
         Cow::Borrowed(rs)
     } else {
         Cow::Owned(salmon_core::RefSeqs::from_sequences(crate::load_ref_bytes(
-            opts.transcripts.as_ref().unwrap(),
+            run.input.targets().unwrap(),
             &names,
             &lengths,
         )?))
@@ -2317,13 +2422,8 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
     // deterministic run's first pass maps and writes the RAD without ever
     // assembling a class (COMBINE-lab/salmon#1140).
     if opts.dump_eq || opts.dump_eq_weights {
-        salmon_eqclass::write_eq_classes(
-            &opts.output_dir,
-            &names,
-            &collapsed,
-            opts.dump_eq_weights,
-        )
-        .context("writing eq_classes.txt.gz")?;
+        salmon_eqclass::write_eq_classes(&run.output_dir, &names, &collapsed, opts.dump_eq_weights)
+            .context("writing eq_classes.txt.gz")?;
     }
 
     // Deterministic EM from a uniform start. With a fixed FLD the collapsed
@@ -2526,6 +2626,7 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
         salmon_model::compute_length_quantiles(&lengths, salmon_model::NUM_LENGTH_CLASSES);
 
     let ambig = salmon_infer::ambiguity_counts(&packed);
+    let mut posterior_report = None;
     let bootstraps: Vec<Vec<f64>> = if opts.skip_quant {
         Vec::new()
     } else if opts.num_bootstraps > 0 {
@@ -2534,15 +2635,24 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
             &opts.em,
             salmon_infer::EffLens::new(&eff_lengths),
             opts.num_bootstraps,
-            0x5A13_0000,
+            replicate_seed(0x5A13_0000, opts.seed),
         )
     } else if opts.num_gibbs_samples > 0 {
-        let gopts = salmon_infer::GibbsOptions::for_em(
-            &opts.em,
-            opts.num_gibbs_samples,
-            opts.thinning_factor,
-        );
-        salmon_infer::gibbs_sample(&packed, &eff_lengths, &counts, &gopts, 0x6217_0000)
+        // The checked dispatch: an engine/prior pairing the sampler cannot
+        // draw from, or samples that are not finite or do not conserve the
+        // fragment count, are an error here for every driver.
+        let gopts = opts.gibbs_options();
+        let (samples, report) = salmon_infer::try_posterior_sample(
+            &packed,
+            &eff_lengths,
+            &counts,
+            &gopts,
+            replicate_seed(0x6217_0000, opts.seed),
+        )
+        .map_err(anyhow::Error::msg)?;
+        log_sampler_report(&report);
+        posterior_report = Some(report);
+        samples
     } else {
         Vec::new()
     };
@@ -2579,7 +2689,7 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
     // this pass's own; *recording* into meta_info.json happens once, in the
     // shared output writer, so the alignment path honours the field too
     // (#1140 — do not extend `diagnostics` with them here or they double).
-    for d in diagnostics.iter().chain(opts.extra_diagnostics.iter()) {
+    for d in diagnostics.iter().chain(run.extra_diagnostics.iter()) {
         if d.severity == "error" {
             tracing::error!("{}", d.message);
         } else {
@@ -2600,7 +2710,6 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
         num_incompatible_fragments: num_frags_incompat,
         lib_format_counts,
         source_programs: provenance.source_programs.clone(),
-        source: crate::FragmentSource::Rad,
         provenance,
         inference_truncated_mass,
         num_eq_classes,
@@ -2613,17 +2722,35 @@ pub fn quantify_rad(opts: &AlignQuantOptions, rad_path: &Path) -> Result<AlignQu
         bias_dump,
         ambig,
         bootstraps,
+        posterior_report,
         em_iters,
         em_converged,
         em_components,
         detected_library_type,
-        total_seconds: opts.prior_seconds + run_timer.elapsed().as_secs_f64(),
+        total_seconds: run.prior_seconds + run_timer.elapsed().as_secs_f64(),
         peak_rss_kb: salmon_core::peak_rss_kb(),
         diagnostics,
     };
-    crate::write_outputs(opts, &result)?;
+    crate::output::write_quant_outputs(opts, run, &result)?;
     timer.mark("output");
     Ok(result)
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::replicate_seed;
+
+    /// `--seed 0` (the default) must reproduce salmon's fixed replicate seeds,
+    /// and different seeds must give different bases for each replicate kind.
+    #[test]
+    fn seed_zero_is_the_fixed_seed_and_seeds_differ() {
+        for base in [0x5A13_0000u64, 0x6217_0000] {
+            assert_eq!(replicate_seed(base, 0), base);
+            let s: std::collections::HashSet<u64> =
+                (0..1000).map(|k| replicate_seed(base, k)).collect();
+            assert_eq!(s.len(), 1000);
+        }
+    }
 }
 
 #[cfg(test)]

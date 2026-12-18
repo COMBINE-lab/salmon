@@ -5,7 +5,8 @@
 //! alignment mode counted every aligned fragment as mapped, regardless of the
 //! strand-compatibility filter applied during assignment.
 
-use salmon_align::AlignQuantOptions;
+mod common;
+use common::Opts;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -15,12 +16,12 @@ use std::path::{Path, PathBuf};
 /// Records of a fragment are consecutive (grouped by read name), as an aligner
 /// emits them. Returns the SAM path.
 /// The alignment-mode pipeline: BAM/SAM to an intermediate RAD, then quantify it.
-fn quantify_two_phase(opts: &AlignQuantOptions) -> anyhow::Result<salmon_align::AlignQuantResult> {
+fn quantify_two_phase(opts: &Opts) -> anyhow::Result<salmon_align::AlignQuantResult> {
     let mut opts = opts.clone();
-    opts.input_is_alignments = true;
-    let rad = opts.output_dir.with_extension("rad");
-    salmon_align::write_alignment_rad(&opts, &rad, salmon_rad::ChunkCodec::None)?;
-    salmon_align::quantify_rad(&opts, &rad)
+    opts.as_alignments();
+    let rad = opts.run.output_dir.with_extension("rad");
+    opts.write_rad(&rad)?;
+    opts.quantify(&rad)
 }
 
 fn write_sam(dir: &Path, n_fwd: usize, n_rev: usize) -> PathBuf {
@@ -79,10 +80,9 @@ fn write_single_end_sam(dir: &Path, n_fwd: usize, n_rev: usize) -> PathBuf {
 }
 
 fn run(sam: &Path, out: &Path, lib_type: &str) -> salmon_align::AlignQuantResult {
-    let mut opts = AlignQuantOptions::new(sam.to_path_buf(), out.to_path_buf());
-    opts.lib_type = lib_type.to_string();
-    opts.transcripts = None; // lengths from @SQ; no error model / bias
-    opts.no_error_model = true;
+    let mut opts = Opts::bam(sam, out);
+    opts.inf.lib_type = lib_type.to_string();
+    opts.input.no_error_model = true;
     quantify_two_phase(&opts).expect("alignment quantification")
 }
 
@@ -323,13 +323,11 @@ fn input_not_grouped_by_read_name_is_refused() {
     }
     drop(f);
 
-    let mut opts = AlignQuantOptions::new(path, tmp.path().join("out"));
-    opts.lib_type = "IU".to_string();
-    opts.no_error_model = true;
+    let mut opts = Opts::bam(&path, &tmp.path().join("out"));
+    opts.inf.lib_type = "IU".to_string();
+    opts.input.no_error_model = true;
     let rad = tmp.path().join("a.rad");
-    let default = salmon_align::write_alignment_rad(&opts, &rad, salmon_rad::ChunkCodec::None)
-        .map(|_| ())
-        .unwrap_err();
+    let default = opts.write_rad(&rad).map(|_| ()).unwrap_err();
     {
         let err = default;
         let err = format!("{err:#}");
@@ -359,13 +357,12 @@ fn unmapped_fragments_count_against_the_mapping_rate() {
     }
     drop(f);
 
-    let mut opts = AlignQuantOptions::new(path, tmp.path().join("rad_out"));
-    opts.lib_type = "IU".to_string();
-    opts.no_error_model = true;
+    let mut opts = Opts::bam(&path, &tmp.path().join("rad_out"));
+    opts.inf.lib_type = "IU".to_string();
+    opts.input.no_error_model = true;
     let rad = tmp.path().join("a.rad");
-    let summary =
-        salmon_align::write_alignment_rad(&opts, &rad, salmon_rad::ChunkCodec::None).unwrap();
+    let summary = opts.write_rad(&rad).unwrap();
     assert_eq!((summary.num_processed, summary.num_mapped), (8, 2), "RAD");
-    let res = salmon_align::quantify_rad(&opts, &rad).unwrap();
+    let res = opts.quantify(&rad).unwrap();
     assert_eq!((res.num_processed, res.num_mapped), (8, 2), "requant");
 }

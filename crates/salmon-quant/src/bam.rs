@@ -188,8 +188,7 @@ impl BamOutput {
                     .with_context(|| format!("creating BAM output dir {}", parent.display()))?;
             }
         }
-        let staged = staging_path(path);
-        let file = std::fs::File::create(staged.as_deref().unwrap_or(path))
+        let (file, staged) = crate::bam::open_mapping_output(path)
             .with_context(|| format!("creating BAM output {}", path.display()))?;
         let queue_capacity = (threads.max(1) * 2).clamp(4, 32);
         let (sender, receiver): (Sender<Vec<u8>>, Receiver<Vec<u8>>) =
@@ -310,6 +309,19 @@ impl Drop for BamOutput {
         if let Some((partial, _)) = self.staged.take() {
             let _ = std::fs::remove_file(partial);
         }
+    }
+}
+
+/// Keep direct writes to streams and explicit symlinks. A regular file
+/// gets an exclusively created sibling shared by the SAM and BAM paths.
+pub(crate) fn open_mapping_output(
+    path: &Path,
+) -> std::io::Result<(std::fs::File, Option<PathBuf>)> {
+    if let Some(preferred) = staging_path(path) {
+        let (file, actual) = salmon_core::create_staging_file(&preferred)?;
+        Ok((file, Some(actual)))
+    } else {
+        Ok((std::fs::File::create(path)?, None))
     }
 }
 
@@ -550,6 +562,16 @@ fn encode_record(buf: &mut Vec<u8>, record: &AlignmentRecord<'_>) -> io::Result<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn occupied_mapping_partial_is_not_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let preferred = dir.path().join("out.sam.partial");
+        std::fs::write(&preferred, b"keep").unwrap();
+        let (_file, stage) = super::open_mapping_output(&dir.path().join("out.sam")).unwrap();
+        assert_ne!(stage.as_deref(), Some(preferred.as_path()));
+        assert_eq!(std::fs::read(preferred).unwrap(), b"keep");
+    }
+
     #[test]
     fn staging_path_skips_non_regular_targets() {
         let dir = tempfile::tempdir().unwrap();
