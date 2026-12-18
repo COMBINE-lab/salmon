@@ -1865,7 +1865,7 @@ dependencies = [
  "bstr",
  "indexmap",
  "memchr",
- "noodles-bgzf",
+ "noodles-bgzf 0.52.0",
  "noodles-core",
  "noodles-csi",
  "noodles-sam",
@@ -1878,6 +1878,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "950a8570bb43a68697bb34ba39a44f1171faacceb852104d4a35701b86d7ef29"
 dependencies = [
  "bytes",
+ "crossbeam-channel",
+ "rayon",
+ "zlib-rs",
+]
+
+[[package]]
+name = "noodles-bgzf"
+version = "0.54.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7db3607b7eae53a5b5daf67bbcf8171b08869cff1d884bf486a11b0dc0bfa9bd"
+dependencies = [
+ "bytes",
+ "crc32fast",
  "crossbeam-channel",
  "rayon",
  "zlib-rs",
@@ -1901,7 +1914,7 @@ dependencies = [
  "bit-vec",
  "bstr",
  "indexmap",
- "noodles-bgzf",
+ "noodles-bgzf 0.52.0",
  "noodles-core",
 ]
 
@@ -1914,7 +1927,7 @@ dependencies = [
  "bstr",
  "indexmap",
  "lexical-core",
- "noodles-bgzf",
+ "noodles-bgzf 0.52.0",
  "noodles-core",
  "noodles-csi",
  "percent-encoding",
@@ -1929,7 +1942,7 @@ dependencies = [
  "bstr",
  "indexmap",
  "lexical-core",
- "noodles-bgzf",
+ "noodles-bgzf 0.52.0",
  "noodles-core",
  "noodles-csi",
  "noodles-gff",
@@ -1946,7 +1959,7 @@ dependencies = [
  "indexmap",
  "lexical-core",
  "memchr",
- "noodles-bgzf",
+ "noodles-bgzf 0.52.0",
  "noodles-core",
  "noodles-csi",
 ]
@@ -2584,7 +2597,7 @@ dependencies = [
  "flate2",
  "libradicl",
  "noodles-bam",
- "noodles-bgzf",
+ "noodles-bgzf 0.54.0",
  "noodles-sam",
  "rayon",
  "salmon-core",
@@ -2721,7 +2734,7 @@ dependencies = [
  "flate2",
  "libradicl",
  "noodles-bam",
- "noodles-bgzf",
+ "noodles-bgzf 0.54.0",
  "noodles-sam",
  "paraseq",
  "piscem-rs",

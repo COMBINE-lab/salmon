@@ -29,7 +29,7 @@ tracing = { workspace = true }
 flate2 = { workspace = true }
 rayon = { workspace = true }
 crossbeam-channel = { workspace = true }
-noodles-bgzf = "0.52"
+noodles-bgzf = "0.54"
 
 [dev-dependencies]
 tempfile = { workspace = true }
