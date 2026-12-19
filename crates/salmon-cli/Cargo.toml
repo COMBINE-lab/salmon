@@ -13,6 +13,7 @@ name = "salmon"
 path = "src/main.rs"
 
 [dependencies]
+tempfile = { workspace = true }
 salmon-core = { workspace = true }
 mimalloc = "0.1"
 rayon = { workspace = true }
@@ -35,7 +36,6 @@ indicatif = "0.18"
 sysalloc = []
 
 [dev-dependencies]
-tempfile = { workspace = true }
 flate2 = { workspace = true }
 # BAM fixtures for the alignment-input tests (the versions salmon-align reads with).
 noodles-bam = "0.98"

@@ -57,6 +57,7 @@ pub struct RadOutputWriter {
     num_refs: usize,
     /// values to backpatch at finalize (set after the pass; `None` ⇒ placeholder).
     pending_fld: Option<Vec<f64>>,
+    se_prior_explicit: Option<bool>,
     pending_abund: Option<Vec<f64>>,
     /// resolved library format as a `format_id` (see [`crate::LIBRARY_FORMAT_TAG`]).
     pending_libfmt: Option<u8>,
@@ -88,19 +89,6 @@ const SPACE_CHECK_INTERVAL: u64 = 256 * 1024 * 1024;
 /// chunks are still being appended.
 const LOW_SPACE_BYTES: u64 = 512 * 1024 * 1024;
 
-/// The sibling path a RAD file is written to before it is finalized.
-///
-/// Keeping it next to the destination (rather than in a temp dir) means the
-/// final rename is within one filesystem, so it is atomic; a cross-device rename
-/// would degrade to a copy and reintroduce the partial-file window this exists
-/// to close. The pid keeps concurrent runs targeting the same output from
-/// colliding.
-fn partial_path_for(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".partial-{}", std::process::id()));
-    path.with_file_name(name)
-}
-
 impl RadOutputWriter {
     /// Create a RAD file at `path`, writing the prelude + file tags for the
     /// given profile. `ref_names`/`ref_lengths` cover the full reference table.
@@ -131,15 +119,10 @@ impl RadOutputWriter {
         // one up believing it is complete. Rename rather than delete-on-error,
         // because rename is atomic and also covers `SIGKILL`, where no cleanup
         // code of ours would run at all.
-        let partial_path = partial_path_for(path);
-        // `BufWriter` batches small writes into large ones; without it every
-        // chunk append would become a separate system call.
-        let file = BufWriter::new(
-            File::create(&partial_path)
-                .with_context(|| format!("creating RAD output file {}", partial_path.display()))?,
-        );
-        // Writing the prelude here means the file is valid (if empty) from the
-        // moment it is created.
+        let preferred = salmon_core::rad_partial_path(path);
+        let (file, partial_path) = salmon_core::create_staging_file(&preferred)
+            .with_context(|| format!("creating RAD output file {}", preferred.display()))?;
+        let file = BufWriter::new(file);
         let fw = RadFileWriter::new(file, &prelude, &file_tag_map)?;
         Ok(Self {
             final_path: path.to_path_buf(),
@@ -150,6 +133,7 @@ impl RadOutputWriter {
             num_refs: ref_names.len(),
             // Nothing is baked until the run finishes.
             pending_fld: None,
+            se_prior_explicit: None,
             pending_abund: None,
             pending_libfmt: None,
             pending_score_kind: None,
@@ -178,6 +162,12 @@ impl RadOutputWriter {
     /// FLD parity. Padded/truncated to the reserved `fld_len`.
     pub fn set_frag_length_dist(&mut self, log_pmf: &[f64]) {
         self.pending_fld = Some(log_pmf.to_vec());
+    }
+
+    /// Record whether the mean or SD of a single-end baked prior was supplied.
+    /// Call this for single-end output when the producer knows the origin.
+    pub fn set_se_prior_explicit(&mut self, explicit: bool) {
+        self.se_prior_explicit = Some(explicit);
     }
 
     /// Bake initial per-reference abundance estimates into the header at finalize
@@ -276,6 +266,12 @@ impl RadOutputWriter {
             // lengths rather than uniformly likely ones.
             pmf.resize(fld_len, f64::NEG_INFINITY);
             w.backpatch_file_tag_value(crate::FRAG_LENGTH_DIST_TAG, &TagValue::ArrayF64(pmf))?;
+            if let Some(explicit) = self.se_prior_explicit {
+                w.backpatch_file_tag_value(
+                    crate::SE_PRIOR_EXPLICIT_TAG,
+                    &TagValue::U8(u8::from(explicit)),
+                )?;
+            }
             flags |= BAKED_FLD;
         }
         if let Some(mut abund) = pending_abund {

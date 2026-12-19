@@ -10,7 +10,8 @@
 
 use std::path::Path;
 
-use salmon_align::{quantify_rad, AlignQuantOptions};
+mod common;
+use common::Opts;
 use salmon_rad::{frag_map_type, FragmentChunkBuf, RadHit, RadOutputWriter, RadProfile};
 
 /// A RAD whose reference table is `[t0, t1, dA]` with `dA` marked as the decoy
@@ -77,13 +78,13 @@ fn requant_outputs_honor_the_contract() {
     write_decoy_rad(&rad);
 
     let out = tmp.path().join("out");
-    let mut o = AlignQuantOptions::new(rad.clone(), out.clone());
-    o.lib_type = "IU".to_string();
-    o.fld_mean = 200.0;
-    o.fld_sd = 20.0;
-    o.num_bootstraps = 2;
-    o.dump_eq = true;
-    let res = quantify_rad(&o, &rad).expect("quantify_rad");
+    let mut o = Opts::rad(&rad, &out);
+    o.inf.lib_type = "IU".to_string();
+    o.inf.fld_mean = 200.0;
+    o.inf.fld_sd = 20.0;
+    o.inf.num_bootstraps = 2;
+    o.inf.dump_eq = true;
+    let res = o.quantify(&rad).expect("quantify_rad");
     assert_eq!(res.num_mapped, 50);
 
     // quant.sf: the decoy block is excluded, exactly as reads mode excludes it.
@@ -189,11 +190,11 @@ fn rad_without_decoy_boundary_emits_every_reference() {
     w.finalize().unwrap();
 
     let out = tmp.path().join("out");
-    let mut o = AlignQuantOptions::new(rad.clone(), out.clone());
-    o.lib_type = "IU".to_string();
-    o.fld_mean = 200.0;
-    o.fld_sd = 20.0;
-    quantify_rad(&o, &rad).expect("quantify_rad");
+    let mut o = Opts::rad(&rad, &out);
+    o.inf.lib_type = "IU".to_string();
+    o.inf.fld_mean = 200.0;
+    o.inf.fld_sd = 20.0;
+    o.quantify(&rad).expect("quantify_rad");
     let sf = std::fs::read_to_string(out.join("quant.sf")).unwrap();
     assert_eq!(sf.lines().count(), 1 + 2);
 }

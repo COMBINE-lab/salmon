@@ -1,15 +1,16 @@
 //! RAD-input quantification must report measured strand-compatibility counts in
 //! `lib_format_counts.json` (#1130), not the historical hardcoded `1.0`.
 //!
-//! This is what makes the full `--deterministic` flow correct: its phase 2 is a
-//! RAD requant into the final output directory, whose `write_outputs` rewrites
-//! the mapping pass's `lib_format_counts.json`. If the requant did not measure,
-//! every deterministic run would end with placeholder values no matter what the
-//! mapping pass tallied — which is exactly the bug this test would catch.
+//! This is what makes every two-phase run correct: its phase 2 is a RAD requant,
+//! and that pass is the one that writes the run's `lib_format_counts.json`. If
+//! the requant did not measure, every run would end with placeholder values no
+//! matter what the mapping pass tallied — which is exactly the bug this test
+//! would catch.
 
 use std::path::Path;
 
-use salmon_align::{quantify_rad, AlignQuantOptions};
+mod common;
+use common::Opts;
 use salmon_rad::{frag_map_type, FragmentChunkBuf, RadHit, RadOutputWriter, RadProfile};
 
 /// Write a salmon RAD of uniquely-mapped proper pairs on one transcript:
@@ -86,11 +87,11 @@ fn rad_requant_lib_format_counts_report_incompatible_fragments() {
     write_mixed_orientation_rad(&rad, n_isf, n_isr);
 
     let run = |lib_type: &str, out: &Path| -> salmon_align::AlignQuantResult {
-        let mut o = AlignQuantOptions::new(rad.clone(), out.to_path_buf());
-        o.lib_type = lib_type.to_string();
-        o.fld_mean = 200.0;
-        o.fld_sd = 20.0;
-        quantify_rad(&o, &rad).expect("quantify_rad")
+        let mut o = Opts::rad(&rad, out);
+        o.inf.lib_type = lib_type.to_string();
+        o.inf.fld_mean = 200.0;
+        o.inf.fld_sd = 20.0;
+        o.quantify(&rad).expect("quantify_rad")
     };
 
     // Stranded ISF: the ISR-observed fragments are judged and found wrong-strand;
@@ -193,11 +194,11 @@ fn rad_requant_auto_detects_and_filters() {
     let rad = tmp.path().join("skewed.rad");
     write_mixed_orientation_rad(&rad, 48, 2);
     let out = tmp.path().join("auto_skewed");
-    let mut o = AlignQuantOptions::new(rad.clone(), out.clone());
-    o.lib_type = "A".to_string();
-    o.fld_mean = 200.0;
-    o.fld_sd = 20.0;
-    let res = quantify_rad(&o, &rad).expect("quantify_rad");
+    let mut o = Opts::rad(&rad, &out);
+    o.inf.lib_type = "A".to_string();
+    o.inf.fld_mean = 200.0;
+    o.inf.fld_sd = 20.0;
+    let res = o.quantify(&rad).expect("quantify_rad");
     assert_eq!(res.detected_library_type.as_deref(), Some("ISF"));
     assert_eq!(res.num_mapped, 48);
     let v = lib_counts(&out);
@@ -213,11 +214,11 @@ fn rad_requant_auto_detects_and_filters() {
     let rad = tmp.path().join("balanced.rad");
     write_mixed_orientation_rad(&rad, 30, 20);
     let out = tmp.path().join("auto_balanced");
-    let mut o = AlignQuantOptions::new(rad.clone(), out.clone());
-    o.lib_type = "A".to_string();
-    o.fld_mean = 200.0;
-    o.fld_sd = 20.0;
-    let res = quantify_rad(&o, &rad).expect("quantify_rad");
+    let mut o = Opts::rad(&rad, &out);
+    o.inf.lib_type = "A".to_string();
+    o.inf.fld_mean = 200.0;
+    o.inf.fld_sd = 20.0;
+    let res = o.quantify(&rad).expect("quantify_rad");
     assert_eq!(res.detected_library_type.as_deref(), Some("IU"));
     assert_eq!(res.num_mapped, 50);
     let v = lib_counts(&out);
@@ -240,11 +241,11 @@ fn rad_requant_baked_library_format_is_authoritative() {
     let isr = salmon_core::LibraryFormat::parse("ISR").unwrap();
     write_mixed_orientation_rad_baked(&rad, 30, 20, Some(isr));
     let out = tmp.path().join("auto_baked");
-    let mut o = AlignQuantOptions::new(rad.clone(), out.clone());
-    o.lib_type = "A".to_string();
-    o.fld_mean = 200.0;
-    o.fld_sd = 20.0;
-    let res = quantify_rad(&o, &rad).expect("quantify_rad");
+    let mut o = Opts::rad(&rad, &out);
+    o.inf.lib_type = "A".to_string();
+    o.inf.fld_mean = 200.0;
+    o.inf.fld_sd = 20.0;
+    let res = o.quantify(&rad).expect("quantify_rad");
     assert_eq!(res.detected_library_type.as_deref(), Some("ISR"));
     // Only the 20 ISR-observed pairs survive the baked type's filter.
     assert_eq!(res.num_mapped, 20);
@@ -268,13 +269,13 @@ fn requant_reports_run_spanning_time_and_inference_path() {
     let rad = tmp.path().join("timed.rad");
     write_mixed_orientation_rad(&rad, 30, 20);
     let out = tmp.path().join("timed_out");
-    let mut o = AlignQuantOptions::new(rad.clone(), out.clone());
-    o.lib_type = "IU".to_string();
-    o.fld_mean = 200.0;
-    o.fld_sd = 20.0;
-    o.prior_seconds = 100.0;
-    o.external_start_time = Some("Thu Jan  1 00:00:00 2026".to_string());
-    let res = quantify_rad(&o, &rad).expect("quantify_rad");
+    let mut o = Opts::rad(&rad, &out);
+    o.inf.lib_type = "IU".to_string();
+    o.inf.fld_mean = 200.0;
+    o.inf.fld_sd = 20.0;
+    o.run.prior_seconds = 100.0;
+    o.run.external_start_time = Some("Thu Jan  1 00:00:00 2026".to_string());
+    let res = o.quantify(&rad).expect("quantify_rad");
     assert!(
         res.total_seconds >= 100.0,
         "total_seconds {} must include the driver's prior phase",

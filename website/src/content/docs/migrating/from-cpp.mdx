@@ -80,6 +80,12 @@ These still parse so existing scripts run; 2.0 logs a warning and ignores them
   communities this had lower error and put fewer reads on absent genomes than
   C++'s `--meta`; see
   [Metagenomic quantification](../../guides/metagenomics/#difference-from-salmon-1x).
+- **`--softclip` charges for each clip.** C++ salmon (and 2.x through 2.13.0)
+  clipped poorly aligning read ends for free. 2.x now charges `--softclipPenalty`
+  (default `10`) per clip, which stops reads gaining near-tied extra transcripts
+  where isoforms differ near a read end. `--softclipPenalty 0` restores free
+  clipping; see
+  [Soft-clipping](../../guides/mapping-modes/#soft-clipping-off-by-default).
 - **`-g/--geneMap`: unmatched transcripts are reported differently, not
   aggregated differently.** As in C++ salmon's `aggregateEstimatesToGeneLevel`, a
   transcript with no gene-map entry is emitted as its own single-transcript gene,

@@ -35,12 +35,18 @@ use salmon_eqclass::CollapsedEqClasses;
 
 mod components;
 mod daarem;
+pub mod nuts;
 mod packed;
 pub mod uncertainty;
 
 pub use components::ComponentSummary;
+pub use nuts::{nuts_sample, NutsStats, NUTS_MIN_PRIOR, NUTS_SPARSE_MIN_PRIOR};
 pub use packed::{PackedEqClasses, PosteriorMethod};
-pub use uncertainty::{ambiguity_counts, bootstrap, gibbs_sample, GibbsOptions};
+pub use uncertainty::{
+    ambiguity_counts, bootstrap, gibbs_sample, posterior_sample, try_posterior_sample,
+    GibbsOptions, GibbsPriorSource, PosteriorSampler, SamplerPriorError, SamplerReport,
+    POSTERIOR_PRIOR_LIMIT,
+};
 
 /// EM/VBEM acceleration scheme applied on top of the fixed-point map.
 ///

@@ -4,8 +4,8 @@
 //!
 //! Almost nothing, deliberately. Its job is to turn a command line into one of
 //! the option structs the library crates take (`IndexBuildOptions`,
-//! `QuantOptions`, `AlignQuantOptions`, …), call the corresponding entry point,
-//! and report the result. All the science lives in those crates, which is why
+//! `InferenceOptions` plus one small per-input struct, …), call the
+//! corresponding entry point, and report the result. All the science lives in those crates, which is why
 //! they can be used as libraries and tested without a command line.
 //!
 //! What does live here is everything that only matters to a person at a
@@ -33,13 +33,16 @@ use clap::{Args, Parser, Subcommand};
 // The global allocator (mimalloc by default). See the module for why the quant
 // hot path is sensitive to this and how the diagnostic features select it.
 mod global_alloc;
+mod rad_source;
 
-use salmon_align::{
-    project_genome_bam_to_rad, quantify_rad, AlignQuantOptions, ExplicitFldArgs, FldPolicy,
-    GenomeProjectOptions,
-};
+use salmon_align::{BamInput, ExplicitFldArgs, FldPolicy, GenomeProjectOptions, InferenceOptions};
 use salmon_index::{build as build_index, IndexBuildOptions};
-use salmon_quant::{map_to_rad, ChunkCodec, EmAccel, EmStop, ProgressCounters, QuantOptions};
+use salmon_quant::{
+    ChunkCodec, EmAccel, EmStop, MapOptions, PosteriorSampler, ProgressCounters,
+    POSTERIOR_PRIOR_LIMIT,
+};
+
+use rad_source::{RadPlacement, RadSource};
 
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -197,6 +200,28 @@ impl From<EmAccelArg> for EmAccel {
     }
 }
 
+/// CLI surface for [`PosteriorSampler`]: the engine that draws the
+/// `--numGibbsSamples` posterior samples.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum PosteriorSamplerArg {
+    /// salmon's data-augmentation Gibbs sampler (the default).
+    Gibbs,
+    /// The blocked No-U-Turn sampler targets the same posterior and can
+    /// mix faster than Gibbs on highly expressed, near-identical isoforms.
+    /// A flat prior must be at least 0.05 per transcript. Length scaling
+    /// requires --vbPrior of at least 0.5. --gibbsPrior sets a flat prior.
+    Nuts,
+}
+
+impl From<PosteriorSamplerArg> for PosteriorSampler {
+    fn from(a: PosteriorSamplerArg) -> Self {
+        match a {
+            PosteriorSamplerArg::Gibbs => PosteriorSampler::Gibbs,
+            PosteriorSamplerArg::Nuts => PosteriorSampler::Nuts,
+        }
+    }
+}
+
 /// CLI surface for [`EmStop`]: when an unaccelerated EM/VBEM run stops.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum EmStopArg {
@@ -261,6 +286,21 @@ fn resolve_vb_prior(given: Option<f64>, per_nucleotide: bool) -> f64 {
     } else {
         DEFAULT_VB_PRIOR
     })
+}
+
+/// Refuse a posterior-sampling engine that cannot sample the prior this run
+/// would give it, with the explanation to show the user. The configuration is
+/// the one the quantifier itself samples with
+/// ([`InferenceOptions::gibbs_options`]), so the check reads the *resolved*
+/// prior (whatever produced it), not the raw flags. Nothing to check when no
+/// Gibbs samples will be drawn.
+fn check_posterior_sampler(inf: &InferenceOptions) -> Result<()> {
+    if inf.num_gibbs_samples == 0 || inf.skip_quant {
+        return Ok(());
+    }
+    inf.gibbs_options()
+        .check_sampler_prior()
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Minimum EM/VBEM iterations under the global stopping rule (salmon 1.x's).
@@ -750,12 +790,40 @@ struct QuantArgs {
         conflicts_with = "num_bootstraps"
     )]
     num_gibbs_samples: u32,
-    /// Gibbs thinning factor.
-    /// Option-typed (default 16 at use) so passing it without Gibbs sampling
-    /// can be reported rather than silently doing nothing — the sibling
-    /// `--bamCompressThreads` without `--writeBam` already hard-errors.
+    /// Gibbs thinning factor: rounds (gibbs) or sweeps (nuts) between recorded
+    /// samples [default: 16 for --posteriorSampler gibbs, 1 for nuts].
+    // Option-typed (default resolved at use) so passing it without Gibbs sampling
+    // can be reported rather than silently doing nothing — the sibling
+    // `--bamCompressThreads` without `--writeBam` already hard-errors.
     #[arg(long = "thinningFactor", value_parser = clap::value_parser!(u32).range(1..))]
     thinning_factor: Option<u32>,
+    /// Select the engine for --numGibbsSamples. The default is `gibbs`.
+    /// The blocked No-U-Turn sampler (`nuts`) can improve mixing for
+    /// highly expressed families of near-identical isoforms. It requires
+    /// a flat prior of at least 0.05 per transcript or a length-scaled
+    /// prior with --vbPrior of at least 0.5. An explicit --gibbsPrior
+    /// makes the sampling prior flat even with --perNucleotidePrior.
+    /// Default --thinningFactor is 16 for gibbs and 1 for nuts.
+    // Option-typed so passing it without --numGibbsSamples can be reported.
+    #[arg(long = "posteriorSampler", value_enum)]
+    posterior_sampler: Option<PosteriorSamplerArg>,
+    /// Prior for the --numGibbsSamples posterior samples, in pseudo-fragments
+    /// per transcript (with either --posteriorSampler) [default: max(1,
+    /// --vbPrior) per transcript with VBEM, --vbPrior per nucleotide with
+    /// --perNucleotidePrior, 0.001 per transcript with --useEM/--meta]. Changes
+    /// only the samples, not the point estimate in quant.sf. Larger values
+    /// spread more of each ambiguous fragment's mass onto transcripts with
+    /// little unique evidence. With very small values, a transcript can
+    /// stay near zero for many draws. nuts accepts 0.05 and above.
+    #[arg(long = "gibbsPrior", value_name = "F", value_parser = parse_positive_f64)]
+    gibbs_prior: Option<f64>,
+    /// Seed for the inference replicates (--numBootstraps, --numGibbsSamples).
+    /// The replicates are reproducible for a given seed at any thread count;
+    /// a different seed gives an independent set. [default: 0, salmon's fixed
+    /// seeds]
+    // Option-typed so passing it without replicates can be reported.
+    #[arg(long = "seed", value_name = "N")]
+    seed: Option<u64>,
     /// (Long reads) Oxford Nanopore model — not supported; use oarfish instead.
     #[arg(long = "ont")]
     ont: bool,
@@ -953,14 +1021,20 @@ struct QuantArgs {
     /// genome; only affects fragments that retain a transcript candidate.
     #[arg(long = "allowDecoyOrphans")]
     allow_decoy_orphans: bool,
-    /// Allow soft-clipping of read ends during selective alignment: unaligned
-    /// read-end bases are clipped rather than penalized. (salmon's --softclip)
+    /// Allow soft-clipping of read ends during selective alignment: a read end
+    /// that aligns poorly is clipped for `--softclipPenalty` instead of scored
+    /// in full. Implies --softclipOverhangs. (salmon's --softclip)
     #[arg(long = "softclip")]
     softclip: bool,
     /// Allow soft-clipping only of read bases that overhang a transcript end
     /// (a restricted form of --softclip). (salmon's --softclipOverhangs)
     #[arg(long = "softclipOverhangs")]
     softclip_overhangs: bool,
+    /// Score charged for each read end --softclip clips where the transcript
+    /// continues [default: 10]. Bases past a transcript end are clipped free.
+    /// `0` clips for free, as salmon 2.13.0 and earlier did.
+    #[arg(long = "softclipPenalty", value_parser = clap::value_parser!(u16).range(0..=1000))]
+    softclip_penalty: Option<u16>,
     /// Per-target pre-merge chain sub-optimality threshold: keep chains scoring
     /// `>= best_chain_score * thresh` (selective-alignment mode). Between 0 and 1.
     /// Rust default 0.8 (salmon's default is 0.75).
@@ -1350,568 +1424,120 @@ fn write_gene_level(
     Ok(())
 }
 
-/// The phase-2 options for a deterministic reads-mode run: every knob from the
-/// reads-mode request that the RAD quantifier can honour, carried across.
+/// The run's [`InferenceOptions`], from the command line: every flag that says
+/// how fragments become abundances and output files, whatever the input mode.
 ///
-/// This is a separate function so the forwarding can be asserted field by field
-/// in a test. A knob that is simply forgotten here does not fail loudly: the
-/// second pass runs with the default, the run succeeds, and the flag the user
-/// passed silently did nothing. That is how `--biasSpeedSamp` and
-/// `--noBiasLengthThreshold` came to be ignored under `--deterministic`.
+/// This is the one place such a flag is forwarded. Every driver — reads, `-a`,
+/// genome projection, `--rad` — borrows the struct this returns for both of its
+/// phases, so a flag added here reaches all of them, and one that is not added
+/// here reaches none (which a test of any single mode will notice). Before
+/// this function existed the same forwarding was written out four times, and
+/// the copies drifted: `--biasSpeedSamp` and `--noBiasLengthThreshold` were
+/// accepted and ignored in reads mode, the GC shape flags under `--rad`
+/// (#1140).
 ///
-/// # Deliberately not forwarded
-///
-/// The point of the function is to make "audited and correctly omitted"
-/// distinguishable from "forgotten", which a test cannot do for an absence. Every
-/// field of `AlignQuantOptions` this leaves alone is here, with why:
-///
-/// * `ref_seqs`: needs to read the index from disk, and only the caller knows
-///   whether bias correction asked for it. Set immediately after this returns.
-/// * `explicit_fld_args`, `fld_policy`: phase 1 already folded the user's FLD
-///   prior into the bake. Forwarding them would have phase 2 warn that a baked
-///   FLD overrides the run's own `--fldMean`, against a bake that came from that
-///   very argument.
-/// * `num_error_bins`, `discard_orphans`, `no_error_model`,
-///   `deterministic_error_model`: BAM-side knobs. Phase 2 reads a RAD whose
-///   placements were already scored and filtered during mapping.
-/// * `bam`, `output_dir`, `progress`: set by the caller, which owns the paths and
-///   the run's lifecycle.
-/// * `prior_seconds`, `external_start_time`: computed from the caller's clock
-///   after phase 1 finishes, so they cannot be part of a mapping done before it
-///   starts; the caller sets them just before phase 2.
-///
-/// One absence here was a bug rather than a decision, found *from* this list:
-/// `skip_quant` is set on phase 1 unconditionally (its job is to map and write
-/// the RAD) and never reached phase 2, so `--skipQuant --deterministic`
-/// quantified anyway — fixed in #1149 by stopping after phase 1. Being able to
-/// see that from this list is the argument for the list.
-fn requant_options(
-    map_opts: &QuantOptions,
-    rad_path: &std::path::Path,
-    out_dir: &std::path::Path,
-    bias_targets: Option<PathBuf>,
-) -> AlignQuantOptions {
-    let mut q = AlignQuantOptions::new(rad_path.to_path_buf(), out_dir.to_path_buf());
-    q.lib_type = map_opts.lib_type.clone();
-    q.em = map_opts.em.clone();
-    q.range_factorization_bins = map_opts.range_factorization_bins;
-    q.transcripts = bias_targets;
-    q.seq_bias = map_opts.seq_bias;
-    q.gc_bias = map_opts.gc_bias;
-    q.pos_bias = map_opts.pos_bias;
-    q.bias_seed_em_iters = map_opts.bias_seed_em_iters;
-    q.score_exp = map_opts.map_config.score.score_exp;
-    q.incompat_prior = map_opts.incompat_prior;
-    q.sig_digits = map_opts.sig_digits;
-    q.fld_mean = map_opts.fld_mean;
-    q.fld_sd = map_opts.fld_sd;
-    q.fld_max = map_opts.fld_max;
-    q.fld_prior_user_supplied = map_opts.fld_prior_user_supplied;
-    q.gc_bins = map_opts.gc_bins;
-    q.cond_gc_bins = map_opts.cond_gc_bins;
-    q.num_bootstraps = map_opts.num_bootstraps;
-    q.num_gibbs_samples = map_opts.num_gibbs_samples;
-    q.thinning_factor = map_opts.thinning_factor;
-    // The two below were missing until #1140's audit: the RAD quantifier
-    // honours both, so dropping them meant the flag was accepted and then
-    // ignored.
-    q.bias_speed_samp = map_opts.bias_speed_samp;
-    q.no_bias_length_threshold = map_opts.no_bias_length_threshold;
-    // Phase 2 is where the equivalence classes exist, so it is where they are
-    // dumped. Phase 1 has none to dump (COMBINE-lab/salmon#1140), which is why
-    // this mapping has to be built from the request as the user made it, before
-    // the driver clears the flags for phase 1.
-    q.dump_eq = map_opts.dump_eq;
-    q.dump_eq_weights = map_opts.dump_eq_weights;
-    // Honoured by the RAD quantifier's orphan weighting, so the flag survives
-    // the phase-1/phase-2 split instead of dying with the mapping pass
-    // (#1140, audit D14).
-    q.model_single_frag_prob = map_opts.model_single_frag_prob;
-    // Phase 1's mapper already applied the hard filter when choosing what to
-    // write; phase 2 applies it again over the RAD's per-hit scores, which is
-    // where the eq-class weights are actually formed.
-    q.hard_filter = map_opts.map_config.score.hard_filter;
-    // Same shape as the eq dumps: phase 2 owns the run's final bias models
-    // (phase 1's dump site is gated off by skip_quant), so `--dumpBiasModels`
-    // is honoured by the requant's shared writer (#1140: the flag silently
-    // vanished when deterministic became the default).
-    q.dump_bias_models = map_opts.dump_bias_models;
-    // The RAD path gained these two with #1148; before that they existed only in
-    // reads mode, so `--deterministic` accepted them and quantified as though
-    // they had not been passed.
-    q.no_length_correction = map_opts.no_length_correction;
-    q.no_effective_length_correction = map_opts.no_effective_length_correction;
-    q.no_frag_length_dist = map_opts.no_frag_length_dist;
-    q
+/// What a mode cannot act on is switched off in [`tailor_to_input`], where
+/// each exception is listed with its reason, not by leaving it out here.
+/// Flags that configure one input only (the read mapper, the alignment error
+/// model, the projection) are not inference options and live in that input's
+/// own struct.
+fn inference_options(args: &QuantArgs) -> InferenceOptions {
+    let mut inf = InferenceOptions::new(&args.lib_type);
+    // `--meta` (metagenomic preset) forces plain EM (no VBEM) and, by default,
+    // equivalence classes without range factorization. salmon 1.x's preset also
+    // set initUniform, which the offline EM here always does, and
+    // noRichEqClasses (every within-class weight set to 1). The port mapped the
+    // latter to zero range-factorization bins, which still pools the weights
+    // rather than dropping them. An explicit --rangeFactorizationBins is honoured.
+    inf.em.use_vbem = !args.use_em && !args.meta;
+    inf.em.vb_prior = resolve_vb_prior(args.vb_prior, args.per_nucleotide_prior);
+    inf.em.per_nucleotide_prior = args.per_nucleotide_prior;
+    inf.em.accel = args.em_accel.into();
+    inf.em.bootstrap = bootstrap_mode(args.legacy_bootstraps);
+    apply_stop_rule(&mut inf.em, args.stop_rule);
+    inf.range_factorization_bins =
+        resolve_range_factorization_bins(args.meta, args.range_factorization_bins);
+    // --scoreExp scales the best-minus-score soft weight and --hardFilter
+    // replaces it; the RAD quantifier applies both to AS-scored placements
+    // exactly as it does to selective-alignment ones, and in reads mode the
+    // mapper takes the same two values.
+    inf.score_exp = args.score_exp.unwrap_or(1.0);
+    inf.hard_filter = args.hard_filter;
+    inf.incompat_prior = args.incompat_prior;
+    // A RAD records orphan placements, so the flag that governs them means
+    // something for `--rad` as well as `-a` (#1140).
+    inf.discard_orphans = args.discard_orphans;
+    inf.model_single_frag_prob = !args.no_single_frag_prob;
+    inf.no_frag_length_dist = args.no_frag_length_dist;
+    inf.no_length_correction = args.no_length_correction;
+    inf.no_effective_length_correction = args.no_effective_length_correction;
+    inf.seq_bias = args.seq_bias;
+    inf.gc_bias = args.gc_bias;
+    inf.pos_bias = args.pos_bias;
+    inf.bias_seed_em_iters = args.bias_seed_em_iters;
+    inf.bias_speed_samp = args.bias_speed_samp.unwrap_or(5);
+    inf.no_bias_length_threshold = args.no_bias_length_threshold;
+    inf.gc_bins = args.num_gc_bins.unwrap_or(25);
+    inf.cond_gc_bins = args.conditional_gc_bins.unwrap_or(3);
+    inf.dump_bias_models = args.dump_bias_models;
+    inf.fld_mean = args.fld_mean.unwrap_or(DEFAULT_FLD_MEAN);
+    inf.fld_sd = args.fld_sd.unwrap_or(DEFAULT_FLD_SD);
+    inf.fld_max = args.fld_max.unwrap_or(DEFAULT_FLD_MAX);
+    inf.fld_policy = args.fld_policy.into();
+    // Only what the user actually typed (see `InferenceOptions::explicit_fld_args`).
+    inf.explicit_fld_args = ExplicitFldArgs {
+        mean: args.fld_mean.is_some(),
+        sd: args.fld_sd.is_some(),
+        max: args.fld_max.is_some(),
+    };
+    inf.num_bootstraps = args.num_bootstraps;
+    inf.num_gibbs_samples = args.num_gibbs_samples;
+    // The engine and an explicit thinning factor; the thinning default depends
+    // on the engine and is resolved by `InferenceOptions::thinning`.
+    inf.thinning_factor = args.thinning_factor;
+    inf.posterior_sampler = args
+        .posterior_sampler
+        .map_or(PosteriorSampler::Gibbs, Into::into);
+    inf.gibbs_prior = args.gibbs_prior;
+    inf.seed = args.seed.unwrap_or(0);
+    inf.dump_eq = args.dump_eq;
+    inf.dump_eq_weights = args.dump_eq_weights;
+    inf.sig_digits = args.sig_digits;
+    inf.skip_quant = args.skip_quant;
+    inf
 }
 
-/// Deterministic reads-mode quantification: map the FASTQ once to an
-/// intermediate RAD (baking a fixed, order-independent FLD and the resolved
-/// library format), then quantify from that RAD via [`quantify_rad`]. Because the
-/// FLD is fixed before equivalence-class assembly, the result is byte-identical
-/// across runs and thread counts. Re-reading the RAD is cheap, so this avoids a
-/// second *mapping* pass; the requant derives its own abundances from the RAD.
-/// Bias correction needs the reference sequence, but since we control both passes
-/// and phase 1 loads the index, we hand the index's sequences to phase 2 — so
-/// `--deterministic --seqBias/--gcBias/--posBias` needs no separate `-t`.
-/// Where a two-phase run's salmon-owned intermediate RAD lives: in
-/// `--radScratchDir` when given (created if needed; suffixed with the pid and the
-/// start time so concurrent runs sharing one scratch volume cannot collide — a pid
-/// alone repeats across containers and nodes), else under the output directory as
-/// before.
-fn intermediate_rad_path(
-    out_dir: &std::path::Path,
-    scratch_dir: Option<&std::path::Path>,
-    stem: &str,
-) -> Result<PathBuf> {
-    match scratch_dir {
-        Some(d) => {
-            std::fs::create_dir_all(d)
-                .with_context(|| format!("creating --radScratchDir {}", d.display()))?;
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |t| t.as_nanos());
-            Ok(d.join(format!("{stem}-{}-{nanos:x}.rad", std::process::id())))
-        }
-        None => Ok(out_dir.join(format!("{stem}.rad"))),
-    }
+/// The input modes `salmon quant` has, for [`tailor_to_input`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputMode {
+    /// `-1/-2` or `-r`: salmon maps the reads itself
+    Reads,
+    /// `-a` (a transcriptome BAM, or a genome BAM with `--annotation`)
+    Alignments,
+    /// `--rad`
+    Rad,
 }
 
-/// Best-effort removal of a salmon-owned intermediate RAD after a failed phase:
-/// the finalized file if it exists, and any `.partial-*` sibling a failed
-/// mapping pass left behind. The failure that fills a disk is precisely the one
-/// where the user needs the space back (#1140); an explicit `--writeRad` path
-/// is user-owned evidence and is never cleaned here.
-fn cleanup_intermediate_rad(path: &std::path::Path) {
-    let _ = std::fs::remove_file(path);
-    if let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
-        let prefix = format!("{name}.partial-");
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
-                if e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n.starts_with(&prefix))
-                {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
+/// Switch off the inference options the selected input mode cannot act on.
+/// Every such flag is also reported to the user by name where the mode is
+/// dispatched (`warn_inert_in_mode`, `warn_unsupported_fld_policy`); this is
+/// what makes the report true.
+fn tailor_to_input(inf: &mut InferenceOptions, mode: InputMode) {
+    match mode {
+        InputMode::Reads => {
+            // `--discardOrphans` configures how *existing* alignments are read;
+            // reads mode governs orphans in the mapper (`--discardOrphansQuasi`).
+            inf.discard_orphans = false;
+            // `--fldPolicy` chooses among a supplied RAD's distributions. This
+            // run bakes its own, from the reads.
+            inf.fld_policy = FldPolicy::Baked;
         }
-    }
-}
-
-/// Total size of the given input files, for the intermediate-RAD space
-/// preflight; unreadable paths contribute 0 (the mapping pass will report them
-/// properly).
-fn total_file_bytes<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> u64 {
-    paths
-        .into_iter()
-        .filter_map(|p| std::fs::metadata(p).ok())
-        .map(|m| m.len())
-        .sum()
-}
-
-/// Warn up front when the volume that will hold the intermediate RAD has less
-/// free space than the total compressed input. The lz4 intermediate is
-/// typically of the same order as the compressed input (and grows with the
-/// multimapping rate, so no fixed per-fragment constant is safe — #1140); this
-/// is a warning rather than an error because the estimate is a proxy, and the
-/// RAD writer's periodic low-space check turns a genuinely filling disk into a
-/// prompt, actionable failure.
-fn preflight_rad_space(rad_path: &std::path::Path, input_bytes: u64) {
-    let dir = rad_path.parent().unwrap_or(std::path::Path::new("."));
-    if let Some(free) = salmon_core::free_disk_bytes(dir) {
-        if free < input_bytes {
-            let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
-            tracing::warn!(
-                "{} has {:.1} GiB free, less than the {:.1} GiB of input; the \
-                 deterministic intermediate RAD is typically of the same order as \
-                 the compressed input and may not fit. Consider --radScratchDir \
-                 <dir> (e.g. /dev/shm or node-local scratch) or --radCompress zstd.",
-                dir.display(),
-                gib(free),
-                gib(input_bytes)
-            );
+        InputMode::Alignments => {
+            // As in reads mode: the distribution is the one this run observes.
+            inf.fld_policy = FldPolicy::Baked;
         }
+        InputMode::Rad => {}
     }
-}
-
-/// Remove the previous run's abundance tables before this one starts. Results
-/// are written as the run goes, so one killed partway would otherwise leave them
-/// beside new metadata, where a later step reads the two as one result.
-fn remove_previous_quant_files(out_dir: &std::path::Path) -> Result<()> {
-    for name in ["quant.sf", "quant.genes.sf"] {
-        let path = out_dir.join(name);
-        match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("removing old {}", path.display()));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-// `--deterministic` (reads mode): a two-pass run. The first pass maps to a RAD
-// with order-independent models baked into the header; the second quantifies
-// from it. Splitting the run this way is what makes the result independent of
-// the thread count.
-fn run_deterministic(
-    mut map_opts: QuantOptions,
-    rad_out: Option<PathBuf>,
-    scratch_dir: Option<&std::path::Path>,
-    keep_rad: bool,
-    gene_map: Option<&GeneMapOpts>,
-    out_dir: &std::path::Path,
-    // The live mapping spinner, owned here so it can be stopped the moment
-    // phase 1 finishes (its counters do not advance during the requant).
-    spinner: Option<ProgressGuard>,
-) -> Result<()> {
-    // Wall-clock accounting spans both phases: phase 2 rewrites
-    // `meta_info.json` into the final output directory, and its
-    // `total_time_seconds` must cover the whole run, not just the requant
-    // (#1140: a 10M-pair run otherwise reports ~0.4s against minutes of wall).
-    let run_start = std::time::Instant::now();
-    // Only seq/GC bias read the reference bases; positional bias needs just
-    // the transcript lengths, which the RAD header carries.
-    let needs_ref_seqs = map_opts.seq_bias || map_opts.gc_bias;
-    // An explicit `--writeRad PATH` is honoured (and kept — it was a requested
-    // output); otherwise a temp under the output directory, removed on success
-    // unless `--keepRad`.
-    let explicit = rad_out.is_some();
-    if explicit && scratch_dir.is_some() {
-        tracing::warn!("--radScratchDir is ignored when --writeRad names an explicit path");
-    }
-    // Scratch placement is for intermediates. Under `--skipQuant` there is no
-    // phase 2 and the RAD is the run's output, so it belongs in the output
-    // directory under its stable name rather than pid-suffixed on a scratch
-    // volume nothing was meant to be kept in. An explicit `--writeRad` still
-    // wins over both.
-    let deliverable = map_opts.skip_quant;
-    if deliverable && !explicit && scratch_dir.is_some() {
-        tracing::info!(
-            "--skipQuant makes the RAD this run's output, so it is written to the output \
-             directory rather than to --radScratchDir"
-        );
-    }
-    let rad_path = match rad_out {
-        Some(p) => p,
-        None => intermediate_rad_path(
-            out_dir,
-            if deliverable { None } else { scratch_dir },
-            "intermediate_mappings",
-        )?,
-    };
-    // The RAD writer opens its file before the mapping pass, so the output
-    // directory (where the default intermediate lives) must exist first.
-    std::fs::create_dir_all(out_dir)
-        .with_context(|| format!("creating output directory {}", out_dir.display()))?;
-    preflight_rad_space(
-        &rad_path,
-        total_file_bytes(
-            map_opts
-                .mates1
-                .iter()
-                .chain(map_opts.mates2.iter())
-                .chain(map_opts.unmated.iter()),
-        ),
-    );
-
-    // Phase 2's options, built from the request exactly as the user made it and
-    // before phase 1 rewrites parts of it for its own purposes. Everything it
-    // needs (the RAD path, the bias targets) is known by now, and building it
-    // here is what keeps "the phase-2 options" meaning the user's request rather
-    // than whatever phase 1 left behind.
-    // No `-t` fallback here: reads mode warns and ignores the flag (the index
-    // carries the reference sequences; see the bias load below). The
-    // `bias_targets` seam on `requant_options` exists for the alignment/RAD
-    // drivers, which have no index to fall back on.
-    let mut q = requant_options(&map_opts, &rad_path, out_dir, None);
-
-    // Phase 1 — map once, write the RAD (bakes the deterministic FLD + resolved
-    // library format); quantification happens in phase 2.
-    //
-    // `skip_quant` is about to be set for phase 1 whatever the user asked, since
-    // phase 1's job is to map and write the RAD. Take the request first: with
-    // `--skipQuant` there is no phase 2, and the RAD is the deliverable rather
-    // than an intermediate. Alignment mode already worked this way.
-    let stop_after_mapping = map_opts.skip_quant;
-    map_opts.skip_quant = true;
-    // The classes live in phase 2, which already has these flags. Left on here,
-    // phase 1 pays for `build_eq` and then writes a well-formed
-    // `eq_classes.txt.gz` declaring zero classes, which phase 2 never overwrites
-    // (COMBINE-lab/salmon#1140).
-    map_opts.dump_eq = false;
-    map_opts.dump_eq_weights = false;
-    remove_previous_quant_files(out_dir)?;
-    let map_res = match map_to_rad(&map_opts, &rad_path) {
-        Ok(r) => r,
-        Err(e) => {
-            if !explicit {
-                cleanup_intermediate_rad(&rad_path);
-            }
-            return Err(e).context("deterministic mapping pass failed");
-        }
-    };
-    drop(spinner); // stop + clear the mapping spinner before phase-2 logging
-    let pct = if map_res.num_processed > 0 {
-        100.0 * map_res.num_mapped as f64 / map_res.num_processed as f64
-    } else {
-        0.0
-    };
-    tracing::info!(
-        "deterministic: mapped {} / {} fragments ({:.2}%); quantifying from intermediate RAD",
-        map_res.num_mapped,
-        map_res.num_processed,
-        pct
-    );
-
-    if stop_after_mapping {
-        // The classes are built by phase 2, which is exactly the pass
-        // `--skipQuant` asks not to run, so there is nothing to dump. Saying so
-        // beats writing no file and no explanation: the removed one-pass path's
-        // `--skipQuant --dumpEq` did produce a dump, so the difference would
-        // otherwise look like the flag being dropped.
-        if q.dump_eq || q.dump_eq_weights {
-            tracing::warn!(
-                "--dumpEq/--dumpEqWeights has nothing to write under --skipQuant --deterministic: \
-                 equivalence classes are built by the quantification pass, which --skipQuant \
-                 skips. Quantify the RAD that was kept with `--rad {} --dumpEq` to produce them.",
-                rad_path.display()
-            );
-        }
-        // Same notice as the other drivers give, so -g is not dropped silently (#1314).
-        if gene_map.is_some() {
-            tracing::info!(
-                "--skipQuant: gene-level aggregation (-g) skipped — no abundances were estimated"
-            );
-        }
-        tracing::info!(
-            "--skipQuant: mapping only; the RAD at {} is the output",
-            rad_path.display()
-        );
-        return Ok(());
-    }
-
-    // Phase 2 — deterministic quant from the RAD (fixed baked FLD + library
-    // format ⇒ order-independent eq-classes + EM). Mirrors the `--rad` knob wiring.
-    // Seq/GC bias need the reference sequence, and in reads mode it always comes
-    // from the index (which carries the sequences by construction — we just
-    // mapped against it); `-t` is warned-and-ignored at dispatch. A previous
-    // comment here claimed `-t` was "honoured as a fallback", but the fallback
-    // was unreachable: with bias on this load always wins, with bias off the
-    // sequences are never read (#1140).
-    if needs_ref_seqs {
-        q.ref_seqs = Some(
-            salmon_index::load_ref_seqs(&map_opts.index_dir)
-                .context("loading reference sequences from the index for deterministic bias")?,
-        );
-    }
-    q.prior_seconds = run_start.elapsed().as_secs_f64();
-    q.external_start_time = Some(map_res.start_time.clone());
-    // Phase 1 wrote the true invocation record and named the read files; keep
-    // both instead of letting the requant's RAD-centric view replace them
-    // (#1140).
-    q.preserve_cmd_info = true;
-    q.read_files = map_opts
-        .mates1
-        .iter()
-        .chain(map_opts.mates2.iter())
-        .chain(map_opts.unmated.iter())
-        .map(|p| p.display().to_string())
-        .collect();
-    let res = match quantify_rad(&q, &rad_path) {
-        Ok(r) => r,
-        Err(e) => {
-            if !explicit && !keep_rad {
-                cleanup_intermediate_rad(&rad_path);
-            }
-            return Err(e).context("deterministic requant pass failed");
-        }
-    };
-    let pct2 = if res.num_processed > 0 {
-        100.0 * res.num_mapped as f64 / res.num_processed as f64
-    } else {
-        0.0
-    };
-    tracing::info!(
-        "{} fragments from intermediate RAD, {} quantified ({:.2}%); {} equivalence classes",
-        res.num_processed,
-        res.num_mapped,
-        pct2,
-        res.num_eq_classes
-    );
-    // No `--skipQuant` guard here, deliberately: this driver returns early for
-    // that case (see `stop_after_mapping` above), so reaching this point means
-    // phase 2 ran and produced real abundances. Guarding on
-    // `map_opts.skip_quant` instead — which phase 1 forces true regardless of
-    // what the user asked — made `-g` a silent no-op in the DEFAULT reads mode
-    // and printed a "--skipQuant" explanation on runs that never passed it.
-    if let Some(gm) = gene_map {
-        write_gene_level(
-            out_dir,
-            gm,
-            &res.quant_rows(),
-            &res.names,
-            &res.lengths,
-            &res.eff_lengths,
-            &res.tpm,
-            &res.counts,
-        )?;
-    }
-    // Remove the intermediate unless kept (an explicit --writeRad path is always
-    // kept).
-    if explicit || keep_rad {
-        tracing::info!("kept intermediate RAD at {}", rad_path.display());
-    } else if let Err(e) = std::fs::remove_file(&rad_path) {
-        tracing::warn!(
-            "could not remove intermediate RAD {}: {e}",
-            rad_path.display()
-        );
-    }
-    Ok(())
-}
-
-/// Alignment-mode `--deterministic`: write the transcriptome BAM's placements to
-/// an intermediate salmon RAD (one pass — baking an order-independent FLD +
-/// library format, and rough abundances when bias is requested), then quantify
-/// from it via the same deterministic [`quantify_rad`] the reads path uses, so
-/// the result is byte-identical across thread counts. Score-based (carries the
-/// BAM `AS` tag) unless `--errorModel` trains the order-independent counting
-/// error model in a second pass over the BAM.
-// The same two-pass split for alignment input: BAM to RAD, then quantify.
-fn run_deterministic_align(
-    mut opts: AlignQuantOptions,
-    rad_out: Option<PathBuf>,
-    scratch_dir: Option<&std::path::Path>,
-    keep_rad: bool,
-    gene_map: Option<&GeneMapOpts>,
-    codec: ChunkCodec,
-) -> Result<()> {
-    // Both phases count toward the reported run time (see run_deterministic).
-    let run_start = std::time::Instant::now();
-    let start_time = salmon_align::asctime_now();
-    // This driver converts the user's BAM into the intermediate RAD itself, so
-    // the fragment-length distribution really was derived from alignments —
-    // phase 2 must not report the internal handoff (`rad_baked`), which is the
-    // right answer only for a RAD the user supplied (#1140).
-    opts.input_is_alignments = true;
-    let out_dir = opts.output_dir.clone();
-    // An explicit `--writeRad PATH` is honoured and kept; otherwise a temp under
-    // the output dir, removed on success unless `--keepRad` (or `--skipQuant`,
-    // where the RAD is the deliverable).
-    let explicit = rad_out.is_some();
-    if explicit && scratch_dir.is_some() {
-        tracing::warn!("--radScratchDir is ignored when --writeRad names an explicit path");
-    }
-    // Same rule as the reads path: `--skipQuant` makes the RAD this run's
-    // output, and an output belongs in the output directory under a stable name
-    // rather than pid-suffixed on a scratch volume.
-    let deliverable = opts.skip_quant;
-    if deliverable && !explicit && scratch_dir.is_some() {
-        tracing::info!(
-            "--skipQuant makes the RAD this run's output, so it is written to the output \
-             directory rather than to --radScratchDir"
-        );
-    }
-    let rad_path = match rad_out {
-        Some(p) => p,
-        None => intermediate_rad_path(
-            &out_dir,
-            if deliverable { None } else { scratch_dir },
-            "intermediate_alignments",
-        )?,
-    };
-    std::fs::create_dir_all(&out_dir)
-        .with_context(|| format!("creating output directory {}", out_dir.display()))?;
-    preflight_rad_space(&rad_path, total_file_bytes(std::iter::once(&opts.bam)));
-
-    // Phase 1 — one BAM pass: write placements + bake FLD / library format
-    // (+ rough abundances when bias is on) so phase 2 is a single baked pass.
-    remove_previous_quant_files(&out_dir)?;
-    let summary = match salmon_align::write_alignment_rad(&opts, &rad_path, codec) {
-        Ok(r) => r,
-        Err(e) => {
-            if !explicit {
-                cleanup_intermediate_rad(&rad_path);
-            }
-            return Err(e).context("deterministic alignment RAD-write pass failed");
-        }
-    };
-    let pct = if summary.num_processed > 0 {
-        100.0 * summary.num_mapped as f64 / summary.num_processed as f64
-    } else {
-        0.0
-    };
-    tracing::info!(
-        "deterministic: wrote {} / {} fragments ({:.2}%) to the intermediate RAD; quantifying",
-        summary.num_mapped,
-        summary.num_processed,
-        pct
-    );
-    // The unusable-`AS` verdict is born here in phase 1, but `meta_info.json`
-    // is written by phase 2 — hand it across so pipelines that only keep the
-    // output directory see it in `diagnostics`, not just the log (#1140).
-    if let Some(w) = &summary.score_tag_warning {
-        opts.extra_diagnostics.push(salmon_core::Diagnostic::new(
-            "bam_score_tags_unusable",
-            "warning",
-            w.clone(),
-        ));
-    }
-
-    // Phase 2 — quantify from the fully-baked RAD (single pass, order-independent).
-    opts.prior_seconds = run_start.elapsed().as_secs_f64();
-    opts.external_start_time = Some(start_time);
-    let res = match quantify_rad(&opts, &rad_path) {
-        Ok(r) => r,
-        Err(e) => {
-            if !explicit && !keep_rad && !opts.skip_quant {
-                cleanup_intermediate_rad(&rad_path);
-            }
-            return Err(e).context("deterministic requant pass failed");
-        }
-    };
-    let pct2 = if res.num_processed > 0 {
-        100.0 * res.num_mapped as f64 / res.num_processed as f64
-    } else {
-        0.0
-    };
-    tracing::info!(
-        "{} fragments from intermediate RAD, {} quantified ({:.2}%); {} equivalence classes",
-        res.num_processed,
-        res.num_mapped,
-        pct2,
-        res.num_eq_classes
-    );
-    // `--skipQuant` estimates no abundances; aggregating the zero rows to
-    // gene level would announce success over an empty result (#1140 — the
-    // deterministic reads driver already skipped it, the others wrote
-    // zeros silently).
-    if opts.skip_quant && gene_map.is_some() {
-        tracing::info!(
-            "--skipQuant: gene-level aggregation (-g) skipped — no abundances were estimated"
-        );
-    } else if let Some(gm) = gene_map {
-        write_gene_level(
-            &out_dir,
-            gm,
-            &res.quant_rows(),
-            &res.names,
-            &res.lengths,
-            &res.eff_lengths,
-            &res.tpm,
-            &res.counts,
-        )?;
-    }
-    if explicit || keep_rad || opts.skip_quant {
-        tracing::info!("kept intermediate RAD at {}", rad_path.display());
-    } else if let Err(e) = std::fs::remove_file(&rad_path) {
-        tracing::warn!(
-            "could not remove intermediate RAD {}: {e}",
-            rad_path.display()
-        );
-    }
-    Ok(())
 }
 
 /// Resolve the RAD chunk-compression codec from the CLI flags.
@@ -1927,138 +1553,6 @@ fn rad_codec_from_args(no_compress_rad: bool, rad_compress: &str) -> Result<Chun
     })
 }
 
-/// Genome-alignment mode (`-a <genome.bam> --annotation <gtf>`): project the
-/// spliced genome alignments into transcriptome coordinates with bramble, write
-/// a salmon RAD, then quantify from it with the deterministic `quantify_rad`.
-/// `q` supplies the EM / bias / output / bootstrap knobs for that requant.
-// `--annotation`: project a genome BAM into transcript coordinates, then
-// quantify the resulting RAD through the ordinary path.
-fn run_genome_project(
-    gp: GenomeProjectOptions,
-    q: AlignQuantOptions,
-    rad_out: Option<PathBuf>,
-    scratch_dir: Option<&std::path::Path>,
-    keep_rad: bool,
-    gene_map: Option<&GeneMapOpts>,
-) -> Result<()> {
-    // Both phases count toward the reported run time (see run_deterministic).
-    let run_start = std::time::Instant::now();
-    let start_time = salmon_align::asctime_now();
-    let out_dir = q.output_dir.clone();
-    let explicit = rad_out.is_some();
-    if explicit && scratch_dir.is_some() {
-        tracing::warn!("--radScratchDir is ignored when --writeRad names an explicit path");
-    }
-    // Deliverable-vs-intermediate rule, same as the reads/alignment drivers
-    // (#1149/#1140): under `--skipQuant` the projected RAD is the run's only
-    // output, so it belongs in the output directory under its stable name —
-    // not pid-suffixed in scratch, where a "successful" run would leave the
-    // output directory empty.
-    let deliverable = q.skip_quant;
-    if deliverable && scratch_dir.is_some() {
-        tracing::info!(
-            "--skipQuant makes the projected RAD this run's output, so it is written to \
-             the output directory rather than to --radScratchDir"
-        );
-    }
-    let rad_path = match rad_out {
-        Some(p) => p,
-        None => intermediate_rad_path(
-            &out_dir,
-            if deliverable { None } else { scratch_dir },
-            "genome_projected",
-        )?,
-    };
-    std::fs::create_dir_all(&out_dir)
-        .with_context(|| format!("creating output directory {}", out_dir.display()))?;
-    preflight_rad_space(&rad_path, total_file_bytes(std::iter::once(&gp.bam)));
-
-    // Phase 1 — project the genome BAM into a fully-baked transcriptome RAD.
-    remove_previous_quant_files(&out_dir)?;
-    let art = match project_genome_bam_to_rad(&gp, &rad_path) {
-        Ok(r) => r,
-        Err(e) => {
-            if !explicit {
-                cleanup_intermediate_rad(&rad_path);
-            }
-            return Err(e).context("genome projection pass failed");
-        }
-    };
-    let pct = if art.num_processed > 0 {
-        100.0 * art.num_mapped as f64 / art.num_processed as f64
-    } else {
-        0.0
-    };
-    tracing::info!(
-        "projected {} / {} read groups ({:.2}%) onto {} annotated transcripts; quantifying",
-        art.num_mapped,
-        art.num_processed,
-        pct,
-        art.names.len()
-    );
-
-    // Phase 2 — quantify from the projected RAD (single baked pass). Hand the
-    // reconstructed transcript sequences to bias correction (no `-t` needed).
-    let mut q = q;
-    // Genome projection is alignment input too: the FLD is observed while
-    // projecting the genome BAM, not carried in from a user-supplied RAD, so
-    // `frag_length_source` must say `alignments` rather than `rad_baked`.
-    q.input_is_alignments = true;
-    if q.ref_seqs.is_none() {
-        q.ref_seqs = art.ref_seqs;
-    }
-    q.prior_seconds = run_start.elapsed().as_secs_f64();
-    q.external_start_time = Some(start_time);
-    let res = match quantify_rad(&q, &rad_path) {
-        Ok(r) => r,
-        Err(e) => {
-            // Under `--skipQuant` the RAD is the deliverable: keep it, as the
-            // success path below and the `-a` driver do.
-            if !explicit && !keep_rad && !deliverable {
-                cleanup_intermediate_rad(&rad_path);
-            }
-            return Err(e).context("genome-projected quantification failed");
-        }
-    };
-    tracing::info!(
-        "{} fragments from projected RAD, {} quantified; {} equivalence classes",
-        res.num_processed,
-        res.num_mapped,
-        res.num_eq_classes
-    );
-    // `--skipQuant` estimates no abundances; aggregating the zero rows to
-    // gene level would announce success over an empty result (#1140 — the
-    // deterministic reads driver already skipped it, the others wrote
-    // zeros silently).
-    if q.skip_quant && gene_map.is_some() {
-        tracing::info!(
-            "--skipQuant: gene-level aggregation (-g) skipped — no abundances were estimated"
-        );
-    } else if let Some(gm) = gene_map {
-        write_gene_level(
-            &out_dir,
-            gm,
-            &res.quant_rows(),
-            &res.names,
-            &res.lengths,
-            &res.eff_lengths,
-            &res.tpm,
-            &res.counts,
-        )?;
-    }
-    if explicit || keep_rad || deliverable {
-        tracing::info!("kept projected RAD at {}", rad_path.display());
-    } else if let Err(e) = std::fs::remove_file(&rad_path) {
-        tracing::warn!("could not remove projected RAD {}: {e}", rad_path.display());
-    }
-    Ok(())
-}
-
-// `salmon quant`: the main entry point. Most of its length is deciding which of
-// the several input modes the flags describe (reads, BAM, genome BAM, RAD; plain
-// or deterministic), validating that the combination makes sense, and reporting
-// clearly when it does not — a wrong mode chosen silently would be far worse
-// than an error.
 /// Warn, by name, about flags the selected mode cannot act on.
 ///
 /// The rule this serves: a flag that does nothing must say so. Salmon already
@@ -2139,6 +1633,38 @@ fn inert_in_mode_message(
     ))
 }
 
+/// Why the soft-clip flags given would do nothing in selective alignment, if
+/// they would: `--fullLengthAlignment` scores the whole read in one DP with no
+/// flank to clip, and `--softclipPenalty` only prices `--softclip`'s clips.
+fn softclip_inert_message(
+    full_length: bool,
+    softclip: bool,
+    overhangs: bool,
+    penalty: bool,
+) -> Option<String> {
+    let given: Vec<&str> = [
+        ("--softclip", softclip),
+        ("--softclipOverhangs", overhangs),
+        ("--softclipPenalty", penalty),
+    ]
+    .iter()
+    .filter_map(|&(name, passed)| passed.then_some(name))
+    .collect();
+    if full_length && !given.is_empty() {
+        return Some(format!(
+            "{} {} no effect with --fullLengthAlignment: it scores the whole read in \
+             one alignment, with no read ends to clip. Ignored.",
+            given.join(", "),
+            if given.len() == 1 { "has" } else { "have" }
+        ));
+    }
+    (penalty && !softclip).then(|| {
+        "--softclipPenalty has no effect without --softclip: it prices only --softclip's \
+         clips (--softclipOverhangs clips past a transcript end for free). Ignored."
+            .to_string()
+    })
+}
+
 /// The reads-mode mapping/scoring/seeding knobs, paired with whether the user
 /// passed each. Every one of these configures salmon's own mapper, so none can
 /// apply to input that arrives already aligned (`-a`) or already mapped
@@ -2160,6 +1686,7 @@ fn reads_only_mapping_flags(args: &QuantArgs) -> Vec<(&'static str, bool)> {
         ("--minAlnProb", args.min_aln_prob.is_some()),
         ("--softclip", args.softclip),
         ("--softclipOverhangs", args.softclip_overhangs),
+        ("--softclipPenalty", args.softclip_penalty.is_some()),
         ("--sparseSeeds", args.sparse_seeds),
         ("--refMEMs", args.refmems),
         ("--uniMEMs", args.unimems),
@@ -2194,10 +1721,341 @@ fn reads_only_mapping_flags(args: &QuantArgs) -> Vec<(&'static str, bool)> {
     ]
 }
 
+// `salmon quant`: the main entry point. It decides which input mode the flags
+// describe (reads, transcriptome BAM, genome BAM, RAD), checks that the
+// combination makes sense, and reports clearly when it does not — a wrong mode
+// chosen silently would be far worse than an error. The run itself is the same
+// for every mode: `rad_source::run`.
 fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     if args.ont {
         long_read_redirect();
     }
+    check_quant_args(&args)?;
+    let nthreads = init_thread_pool(args.threads)?;
+    // Every inference flag is forwarded here, once, for whichever input mode
+    // the flags select.
+    let mut inf = inference_options(&args);
+    // Whether the posterior-sampling engine can sample the prior this run
+    // would give it is settled here, before any mode dispatch, so every driver
+    // shares the check and an unsupported pairing fails before any index is
+    // loaded or read is mapped.
+    check_posterior_sampler(&inf)?;
+    let gene_map = load_gene_map(args.gene_map.clone(), args.ignore_tx_version)?;
+    check_removed_online_flags(&args)?;
+    warn_inert_sampler_flags(&args);
+
+    if inf.em.use_vbem && args.em_accel == EmAccelArg::Daarem {
+        anyhow::bail!(
+            "--emAccel daarem requires plain EM (--useEM or --meta); with VBEM, the \
+             default optimizer, use --emAccel none or squarem"
+        );
+    }
+    if args.meta {
+        tracing::info!(
+            "--meta: metagenomic preset (plain EM, uniform init, {} range-factorization bins{})",
+            inf.range_factorization_bins,
+            if args.range_factorization_bins.is_some() {
+                " as given"
+            } else {
+                ""
+            }
+        );
+    }
+
+    // Where the fragments come from. Each branch reports, by name, the flags
+    // its mode cannot act on.
+    let (mode, source) = if args.alignments.is_some() {
+        (InputMode::Alignments, alignment_source(&args)?)
+    } else if args.rad.is_some() {
+        (InputMode::Rad, supplied_rad_source(&args))
+    } else {
+        (InputMode::Reads, reads_source(&args, nthreads, quiet)?)
+    };
+    check_table_paths(&args, &source)?;
+    tailor_to_input(&mut inf, mode);
+    let placement = RadPlacement {
+        write_rad: args.write_rad.clone(), // honour an explicit --writeRad path
+        scratch_dir: args.rad_scratch_dir.clone(),
+        keep_rad: args.keep_rad,
+    };
+    rad_source::run(source, &inf, &args.output, &placement, gene_map.as_ref())
+}
+
+/// Name the replicate and posterior-sampler flags that have nothing to act on,
+/// whatever the input mode.
+fn warn_inert_sampler_flags(args: &QuantArgs) {
+    if args.seed.is_some() && args.num_gibbs_samples == 0 && args.num_bootstraps == 0 {
+        warn_inert_in_mode(
+            "a run without inference replicates",
+            Some(("seeds", "seed")),
+            "the bootstrap or Gibbs replicates, which need --numBootstraps or --numGibbsSamples",
+            &[("--seed", true)],
+        );
+    }
+    if args.gibbs_prior.is_some() && args.num_gibbs_samples == 0 {
+        warn_inert_in_mode(
+            "a run without Gibbs sampling",
+            Some(("sets", "set")),
+            "the prior of the Gibbs samples, which needs --numGibbsSamples",
+            &[("--gibbsPrior", true)],
+        );
+    }
+    if args.posterior_sampler.is_some() && args.num_gibbs_samples == 0 {
+        warn_inert_in_mode(
+            "a run without Gibbs sampling",
+            Some(("selects", "select")),
+            "the engine that draws Gibbs samples, which needs --numGibbsSamples",
+            &[("--posteriorSampler", true)],
+        );
+    }
+}
+
+/// Check stable, single-writer paths before any directory creation, table
+/// removal, mapping, or quantification. Compare writing paths to each other
+/// too. An earlier kept RAD is a valid input when this run leaves it alone.
+///
+/// This covers what the user names. The files salmon names itself need no
+/// list here: every one is published by renaming a temporary over its
+/// directory entry (`salmon_core::write_via_rename`), so a link left at such
+/// a name is replaced and its target is never opened. What rename cannot
+/// protect is an input that *is* such an entry, hence the owned
+/// subdirectories below.
+fn check_table_paths(args: &QuantArgs, source: &RadSource) -> Result<()> {
+    fn entry(p: &std::path::Path) -> std::io::Result<PathBuf> {
+        use std::path::Component;
+        let absolute = std::path::absolute(p)?;
+        let (Some(dir), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+            return Ok(absolute);
+        };
+        // create_dir_all can make a path such as out/new/../quant.sf
+        // resolve after this check. Resolve the existing prefix first,
+        // including symlinks, then account for the missing components.
+        for prefix in dir.ancestors() {
+            match prefix.canonicalize() {
+                Ok(mut real) => {
+                    for part in dir.strip_prefix(prefix).unwrap().components() {
+                        match part {
+                            Component::ParentDir => {
+                                real.pop();
+                            }
+                            Component::Normal(c) => {
+                                real.push(c);
+                                // We can return to existing directories after "..".
+                                match real.canonicalize() {
+                                    Ok(path) => real = path,
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            _ => (),
+                        }
+                    }
+                    return Ok(real.join(name));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::other("no resolvable parent directory"))
+    }
+    // A file link can pass through an entry that the run will replace.
+    // Checking just the first and last names would miss that dependency.
+    // Keep unresolved streams (e.g. /dev/stdout to a pipe) as single names.
+    fn file_names(path: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
+        let mut current = entry(path)?;
+        let Ok(target) = current.canonicalize() else {
+            return Ok(vec![current]);
+        };
+        let mut names = Vec::new();
+        while current != target && current.is_symlink() {
+            let link = current.read_link()?;
+            let next = entry(&current.with_file_name(link))?;
+            names.push(current);
+            if names.contains(&next) {
+                return Err(std::io::Error::other("cycle in output or input links"));
+            }
+            current = next;
+        }
+        if current != target {
+            names.push(current);
+        }
+        names.push(target);
+        Ok(names)
+    }
+
+    let mut outputs = [
+        "quant.sf",
+        "quant.genes.sf",
+        "cmd_info.json",
+        "lib_format_counts.json",
+        "aux_info/meta_info.json",
+    ]
+    .map(|name| args.output.join(name))
+    .to_vec();
+    if args.dump_bias_models {
+        outputs.push(args.output.join("bias_models.txt"));
+    }
+    if args.write_rad.is_none()
+        && (args.skip_quant || (args.keep_rad && args.rad_scratch_dir.is_none()))
+    {
+        if let Some(stem) = source.intermediate_stem() {
+            outputs.push(args.output.join(format!("{stem}.rad")));
+        }
+    }
+    let mut targets = Vec::new();
+    for path in &outputs {
+        targets.push((path, file_names(path)?));
+    }
+    // The index is a directory of inputs. Check those entries and their
+    // targets before cleanup, including on --skipQuant. In other modes
+    // -i is inert.
+    let index_inputs = match source {
+        RadSource::Reads { map, .. } => salmon_index::index_artifacts(&map.index_dir),
+        _ => Vec::new(),
+    };
+    let inputs = args
+        .mates1
+        .iter()
+        .chain(&args.mates2)
+        .chain(&args.unmated)
+        .chain(&args.alignments)
+        .chain(&args.rad)
+        .chain(&args.targets)
+        .chain(&args.annotation)
+        .chain(&args.genome)
+        .chain(&args.gene_map)
+        .chain(&args.thread_policy)
+        .chain(&index_inputs);
+    let reads = matches!(source, RadSource::Reads { .. });
+    let replicates = !args.skip_quant && (args.num_bootstraps > 0 || args.num_gibbs_samples > 0);
+    let mut owned_dirs = ["aux_info", "logs", "libParams"]
+        .map(|d| args.output.join(d))
+        .to_vec();
+    if replicates {
+        owned_dirs.push(args.output.join("aux_info/bootstrap"));
+    }
+    let owned: Vec<_> = owned_dirs
+        .iter()
+        .map(|dir| {
+            let name = entry(dir)?;
+            // A dangling directory link can start resolving when Salmon
+            // creates another output directory. Reject it before cleanup.
+            let resolved = match name.canonicalize() {
+                Ok(path) => Some(path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !name.is_symlink() => None,
+                Err(e) => {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!("cannot resolve output directory {}: {e}", name.display()),
+                    ))
+                }
+            };
+            Ok::<_, std::io::Error>((name, resolved))
+        })
+        .collect::<std::io::Result<_>>()?;
+    // A SAM/BAM stream or symlink is opened directly. Keep working
+    // links (including /dev/stdout) but reject a dangling target or a
+    // multiply linked regular file that might also be an input.
+    if reads {
+        for path in args.write_mappings.iter().chain(&args.write_bam) {
+            let name = entry(path)?;
+            // SAM/BAM publishes before the RAD is closed. Its final rename
+            // must never replace the RAD's still-open staging file.
+            if let Some(rad) = &args.write_rad {
+                let preferred = salmon_core::rad_partial_path(&entry(rad)?);
+                if name.parent() == preferred.parent()
+                    && name
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .starts_with(preferred.as_os_str().as_encoded_bytes())
+                {
+                    anyhow::ensure!(
+                        !salmon_core::staging_paths(&preferred).any(|p| p == name),
+                        "{} conflicts with a RAD staging path for {}",
+                        path.display(),
+                        rad.display()
+                    );
+                }
+                // The other direction works today only because the mapping
+                // file is published first. Do not depend on that order.
+                let mut partial = name.clone().into_os_string();
+                partial.push(".partial");
+                let rad_name = entry(rad)?;
+                anyhow::ensure!(
+                    !salmon_core::staging_paths(std::path::Path::new(&partial))
+                        .any(|p| p == rad_name),
+                    "{} conflicts with a mapping staging path for {}",
+                    rad.display(),
+                    path.display()
+                );
+            }
+            if name.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
+                let target = name
+                    .metadata()
+                    .with_context(|| format!("resolving mapping output {}", path.display()))?;
+                #[cfg(not(unix))]
+                let _ = target;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    anyhow::ensure!(
+                        !target.is_file() || target.nlink() == 1,
+                        "refusing to follow a mapping link to a hard-linked file at {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+    // Register active side outputs first so later names are checked against them.
+    let side = args
+        .write_rad
+        .iter()
+        .map(|p| (p, args.rad.is_none()))
+        .chain(
+            args.write_mappings
+                .iter()
+                .chain(&args.write_bam)
+                .map(|p| (p, reads)),
+        );
+    for (path, writes) in side.chain(inputs.map(|p| (p, false))) {
+        let names = file_names(path)?;
+        for (table, other) in &targets {
+            anyhow::ensure!(
+                !names.iter().any(|name| other.contains(name)),
+                "{} conflicts with the output {} {}. Choose a different path or output directory.",
+                path.display(),
+                if table.extension().is_some_and(|x| x == "sf") {
+                    "table"
+                } else {
+                    "record"
+                },
+                table.display()
+            );
+        }
+        for (dir, (other, resolved)) in owned_dirs.iter().zip(&owned) {
+            let inside = |p: &PathBuf| {
+                p.starts_with(other) || resolved.as_ref().is_some_and(|r| p.starts_with(r))
+            };
+            anyhow::ensure!(
+                !names.iter().any(inside),
+                "{} is inside {}, which salmon fills with its own output files. Choose a \
+                 different path or output directory.",
+                path.display(),
+                dir.display()
+            );
+        }
+        if writes {
+            targets.push((path, names));
+        }
+    }
+    Ok(())
+}
+
+/// Reject the flag combinations that are wrong whatever the input mode, and
+/// say which accepted-for-compatibility flags do nothing. Runs before any
+/// work, so every mode reports the same problem the same way.
+fn check_quant_args(args: &QuantArgs) -> Result<()> {
     // Validate `-l` here, before any mode dispatch, so every path rejects a
     // bad library type identically. Reads mode parsed it with `?` deep inside
     // `quantify`, while every alignment/RAD call site discarded the error with
@@ -2257,6 +2115,22 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
         );
     }
 
+    // A prior this large cannot be sampled by either engine: one fragment no
+    // longer changes a transcript's mass in double precision. The value is on
+    // the command line, so refuse it here, before any input is opened. (The
+    // sampler's own check stays: a per-nucleotide prior reaches the same limit
+    // through the effective lengths, which are not known yet.)
+    if let Some(p) = args.gibbs_prior {
+        if !p.is_finite() || p >= POSTERIOR_PRIOR_LIMIT {
+            anyhow::bail!(
+                "--gibbsPrior {p:e} is too large: the prior of the posterior samples must be \
+                 below 2^53 (about 9.007e15) pseudo-fragments per transcript. From there on, \
+                 adding a fragment to a transcript's mass no longer changes it in double \
+                 precision, so the samples could not reflect the data."
+            );
+        }
+    }
+
     // `--noLengthCorrection` / `--noEffectiveLengthCorrection` and bias
     // correction cannot both apply: every driver computes `bias_on` only under
     // the default length correction, so the bias request was silently
@@ -2288,6 +2162,16 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
         );
     }
 
+    if args.alignments.is_some()
+        && args.annotation.is_none()
+        && args.error_model
+        && args.targets.is_none()
+    {
+        anyhow::bail!(
+            "--errorModel with transcriptome alignments requires -t/--targets <transcripts.fa>"
+        );
+    }
+
     // Bias correction reads the reference sequence at each alignment's position,
     // and a BAM carries only reference names and lengths — so alignment input
     // needs `-t`. The default (deterministic) `-a` path only discovered this
@@ -2316,15 +2200,19 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
             asked.join(" / ")
         );
     }
+    Ok(())
+}
 
-    // Bound the global rayon pool (used by the EM and bias passes) to the
-    // requested thread count; otherwise it spans every core regardless of -p.
-    let nthreads = if args.threads == 0 {
+/// Bound the global rayon pool (used by the EM and bias passes) to the
+/// requested thread count, and return that count; otherwise the pool spans
+/// every core regardless of `-p`. `0` asks for every core.
+fn init_thread_pool(threads: usize) -> Result<usize> {
+    let nthreads = if threads == 0 {
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
     } else {
-        args.threads
+        threads
     };
     // Clamp to what the machine can actually give. An unsatisfiable `-p` is an
     // ordinary user error — an unset `$SLURM_CPUS_PER_TASK`, a typo'd digit —
@@ -2353,9 +2241,13 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     {
         anyhow::bail!("could not create a thread pool of {nthreads} thread(s): {e}");
     }
-    let out_dir = args.output.clone();
-    let gene_map = load_gene_map(args.gene_map.clone(), args.ignore_tx_version)?;
+    Ok(nthreads)
+}
 
+/// `--online` and its knobs name the one-pass inference path, removed in
+/// 2.12.0: refuse the path, and say that its knobs and `--deterministic` no
+/// longer do anything.
+fn check_removed_online_flags(args: &QuantArgs) -> Result<()> {
     // The one-pass online path was removed in 2.12.0 (deprecated since 2.6.0).
     // Refuse it rather than run a different algorithm than the one requested,
     // and name what replaces each thing it did.
@@ -2401,340 +2293,145 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
             );
         }
     }
-    // `--meta` (metagenomic preset) forces plain EM (no VBEM) and, by default,
-    // equivalence classes without range factorization. salmon 1.x's preset also
-    // set initUniform, which the offline EM here always does, and
-    // noRichEqClasses (every within-class weight set to 1). The port mapped the
-    // latter to zero range-factorization bins, which still pools the weights
-    // rather than dropping them. An explicit --rangeFactorizationBins is honoured.
-    let use_vbem = !args.use_em && !args.meta;
-    let vb_prior = resolve_vb_prior(args.vb_prior, args.per_nucleotide_prior);
-    if use_vbem && args.em_accel == EmAccelArg::Daarem {
-        anyhow::bail!(
-            "--emAccel daarem requires plain EM (--useEM or --meta); with VBEM, the \
-             default optimizer, use --emAccel none or squarem"
-        );
-    }
-    let range_factorization_bins =
-        resolve_range_factorization_bins(args.meta, args.range_factorization_bins);
-    if args.meta {
-        tracing::info!(
-            "--meta: metagenomic preset (plain EM, uniform init, {} range-factorization bins{})",
-            range_factorization_bins,
-            if args.range_factorization_bins.is_some() {
-                " as given"
-            } else {
-                ""
-            }
-        );
-    }
-    // Alignment-based mode: quantify directly from a BAM.
-    // Snapshot before the mode branches move fields out of `args`; both `-a`
-    // and `--rad` report the same set.
-    let reads_only_flags = reads_only_mapping_flags(&args);
-    if let Some(bam) = args.alignments {
-        warn_inert_in_mode(
-            "alignment mode (-a)",
-            Some(("configures", "configure")),
-            "salmon's read mapper, and these alignments were produced by another aligner",
-            &reads_only_flags,
-        );
-        if args.index.is_some() {
-            // Accepted-but-inert flags must say so (#1140): the BAM is
-            // quantified as given; no index is consulted in this mode.
-            tracing::warn!(
-                "-i/--index is ignored in alignment mode (-a): the input alignments are \
-                 quantified directly and the index is never consulted"
-            );
-        }
-        if args.write_unmapped_names {
-            // Only the reads-mode mapper tracks per-read mapping failures; an
-            // alignment/RAD input carries only the records that aligned.
-            tracing::warn!(
-                "--writeUnmappedNames is ignored in alignment mode (-a): unmapped-read \
-                 tracking exists only in reads mode"
-            );
-        }
-        warn_unsupported_mapping_output(
-            &args.write_mappings,
-            &args.write_bam,
-            "alignment mode (-a)",
-            "the input alignments already are the per-mapping records",
-        );
-        warn_unsupported_fld_policy(args.fld_policy, "alignment mode (-a)");
-        let mut opts = AlignQuantOptions::new(bam, args.output);
-        opts.lib_type = args.lib_type;
-        opts.em.use_vbem = use_vbem;
-        opts.range_factorization_bins = range_factorization_bins;
-        opts.transcripts = args.targets;
-        opts.no_error_model = args.no_error_model;
-        opts.deterministic_error_model = args.error_model;
-        opts.seq_bias = args.seq_bias;
-        opts.gc_bias = args.gc_bias;
-        opts.pos_bias = args.pos_bias;
-        opts.bias_seed_em_iters = args.bias_seed_em_iters;
-        opts.incompat_prior = args.incompat_prior;
-        opts.em.vb_prior = vb_prior;
-        opts.em.per_nucleotide_prior = args.per_nucleotide_prior;
-        opts.em.accel = args.em_accel.into();
-        opts.em.bootstrap = bootstrap_mode(args.legacy_bootstraps);
-        apply_stop_rule(&mut opts.em, args.stop_rule);
-        opts.sig_digits = args.sig_digits;
-        opts.fld_mean = args.fld_mean.unwrap_or(DEFAULT_FLD_MEAN);
-        opts.fld_sd = args.fld_sd.unwrap_or(DEFAULT_FLD_SD);
-        opts.fld_max = args.fld_max.unwrap_or(DEFAULT_FLD_MAX);
-        opts.model_single_frag_prob = !args.no_single_frag_prob;
-        // The other half of the --scoreExp policy, which this path already
-        // honours; accepting one and ignoring the other left it half-applied.
-        opts.hard_filter = args.hard_filter;
-        opts.dump_eq = args.dump_eq;
-        opts.dump_eq_weights = args.dump_eq_weights;
-        opts.dump_bias_models = args.dump_bias_models;
-        opts.no_length_correction = args.no_length_correction;
-        opts.no_effective_length_correction = args.no_effective_length_correction;
-        opts.no_frag_length_dist = args.no_frag_length_dist;
-        opts.bias_speed_samp = args.bias_speed_samp.unwrap_or(5);
-        opts.no_bias_length_threshold = args.no_bias_length_threshold;
-        opts.num_error_bins = args.num_error_bins.unwrap_or(4);
-        opts.discard_orphans = args.discard_orphans;
-        opts.gc_bins = args.num_gc_bins.unwrap_or(25);
-        opts.cond_gc_bins = args.conditional_gc_bins.unwrap_or(3);
-        opts.skip_quant = args.skip_quant;
-        opts.num_bootstraps = args.num_bootstraps;
-        opts.num_gibbs_samples = args.num_gibbs_samples;
-        opts.thinning_factor = args.thinning_factor.unwrap_or(16);
-        // --scoreExp scales the best-minus-score soft weight, and the RAD
-        // quantifier applies it to AS-scored placements exactly as it does to
-        // selective-alignment ones — so the deterministic `-a` path honours it.
-        opts.score_exp = args.score_exp.unwrap_or(1.0);
+    Ok(())
+}
 
-        // Genome-alignment mode: `-a <genome.bam> --annotation <gtf>` projects the
-        // spliced genome alignments into transcriptome coordinates (bramble) and
-        // quantifies the projection. Inherently RAD-based / deterministic.
-        if let Some(annotation) = args.annotation.clone() {
-            // Genome projection is inherently deterministic (RAD-based) and has no
-            // error model (bramble exposes no projected CIGAR), so flags that only
-            // matter for transcriptomic alignment are accepted but no-ops here.
-            if args.error_model {
-                tracing::warn!(
-                    "--errorModel has no effect in genome-projection mode (--annotation): \
-                     projection scores by bramble similarity, not an alignment error model"
-                );
-            }
-            let codec = rad_codec_from_args(
-                args.no_compress_rad,
-                args.rad_compress.as_deref().unwrap_or("lz4"),
-            )?;
-            let gp = GenomeProjectOptions {
-                bam: opts.bam.clone(),
+/// Alignment input (`-a`): a transcriptome BAM, written out to a RAD as it
+/// is, or — with `--annotation` — a genome BAM whose spliced alignments are
+/// projected into transcript coordinates (bramble). Either way the RAD bakes
+/// an order-independent FLD and library format, so the result is
+/// byte-identical across thread counts. A transcriptome BAM is scored by its
+/// `AS` tag unless `--errorModel` opts into the order-independent error model.
+fn alignment_source(args: &QuantArgs) -> Result<RadSource> {
+    let bam = args.alignments.clone().expect("alignment mode has -a");
+    warn_inert_in_mode(
+        "alignment mode (-a)",
+        Some(("configures", "configure")),
+        "salmon's read mapper, and these alignments were produced by another aligner",
+        &reads_only_mapping_flags(args),
+    );
+    if args.index.is_some() {
+        // Accepted-but-inert flags must say so (#1140): the BAM is
+        // quantified as given; no index is consulted in this mode.
+        tracing::warn!(
+            "-i/--index is ignored in alignment mode (-a): the input alignments are \
+             quantified directly and the index is never consulted"
+        );
+    }
+    if args.write_unmapped_names {
+        // Only the reads-mode mapper tracks per-read mapping failures; an
+        // alignment/RAD input carries only the records that aligned.
+        tracing::warn!(
+            "--writeUnmappedNames is ignored in alignment mode (-a): unmapped-read \
+             tracking exists only in reads mode"
+        );
+    }
+    warn_unsupported_mapping_output(
+        &args.write_mappings,
+        &args.write_bam,
+        "alignment mode (-a)",
+        "the input alignments already are the per-mapping records",
+    );
+    warn_unsupported_fld_policy(args.fld_policy, "alignment mode (-a)");
+    let codec = rad_codec_from_args(
+        args.no_compress_rad,
+        args.rad_compress.as_deref().unwrap_or("lz4"),
+    )?;
+    if let Some(annotation) = args.annotation.clone() {
+        // Genome projection has no error model (bramble exposes no projected
+        // CIGAR), so flags that only matter for transcriptomic alignment are
+        // accepted but no-ops here.
+        if args.error_model {
+            tracing::warn!(
+                "--errorModel has no effect in genome-projection mode (--annotation): \
+                 projection scores by bramble similarity, not an alignment error model"
+            );
+        }
+        return Ok(RadSource::GenomeBam {
+            project: GenomeProjectOptions {
+                bam,
                 annotation,
                 genome_fasta: args.genome.clone(),
-                lib_type: opts.lib_type.clone(),
                 junc_miss_discount: args.junc_miss_discount,
-                bias: opts.seq_bias || opts.gc_bias || opts.pos_bias,
-                needs_ref_seqs: opts.seq_bias || opts.gc_bias,
-                fld_mean: opts.fld_mean,
-                fld_sd: opts.fld_sd,
-                fld_max: opts.fld_max,
-                bias_seed_em_iters: opts.bias_seed_em_iters,
-                em: opts.em.clone(),
                 rad_codec: codec,
-            };
-            return run_genome_project(
-                gp,
-                opts,
-                args.write_rad.clone(),
-                args.rad_scratch_dir.as_deref(),
-                args.keep_rad,
-                gene_map.as_ref(),
-            );
-        }
+            },
+            targets: args.targets.clone(),
+        });
+    }
+    let mut input = BamInput::new(bam);
+    input.transcripts = args.targets.clone();
+    input.no_error_model = args.no_error_model;
+    input.deterministic_error_model = args.error_model;
+    input.num_error_bins = args.num_error_bins.unwrap_or(4);
+    Ok(RadSource::TranscriptomeBam { input, codec })
+}
 
-        // Deterministic alignment quant: write the BAM's placements to an
-        // intermediate RAD (baking the FLD/library-format + rough abundances)
-        // and requantify from it, for results byte-identical across thread
-        // counts. Score-based (`AS`); `--errorModel` opts into the
-        // order-independent error model.
-        let codec = rad_codec_from_args(
-            args.no_compress_rad,
-            args.rad_compress.as_deref().unwrap_or("lz4"),
-        )?;
-        return run_deterministic_align(
-            opts,
-            args.write_rad.clone(),
-            args.rad_scratch_dir.as_deref(),
-            args.keep_rad,
-            gene_map.as_ref(),
-            codec,
+/// RAD input (`--rad`): quantify directly from a RAD file of mappings. Bias
+/// correction from a RAD uses the reference at each fragment's recorded
+/// position for seq/GC (the transcriptome `-t`); positional bias uses only
+/// the RAD.
+fn supplied_rad_source(args: &QuantArgs) -> RadSource {
+    warn_inert_in_mode(
+        "RAD-input mode (--rad)",
+        Some(("configures", "configure")),
+        "salmon's read mapper, and a RAD already holds the mappings",
+        &reads_only_mapping_flags(args),
+    );
+    if args.index.is_some() {
+        // Accepted-but-inert flags must say so (#1140), same as `-a` above.
+        tracing::warn!(
+            "-i/--index is ignored in RAD-input mode (--rad): the RAD's own reference \
+             table is used and the index is never consulted"
         );
     }
-
-    // RAD-input mode: quantify directly from a RAD file of mappings, in parallel.
-    if let Some(rad_path) = args.rad {
-        warn_inert_in_mode(
-            "RAD-input mode (--rad)",
-            Some(("configures", "configure")),
-            "salmon's read mapper, and a RAD already holds the mappings",
-            &reads_only_flags,
+    if args.write_unmapped_names {
+        tracing::warn!(
+            "--writeUnmappedNames is ignored in RAD-input mode (--rad): a RAD carries \
+             only the fragments that mapped, and no read names"
         );
-        if args.index.is_some() {
-            // Accepted-but-inert flags must say so (#1140), same as `-a` above.
-            tracing::warn!(
-                "-i/--index is ignored in RAD-input mode (--rad): the RAD's own reference \
-                 table is used and the index is never consulted"
-            );
-        }
-        if args.write_unmapped_names {
-            tracing::warn!(
-                "--writeUnmappedNames is ignored in RAD-input mode (--rad): a RAD carries \
-                 only the fragments that mapped, and no read names"
-            );
-        }
-        // The alignment error model scores CIGARs and base qualities, which a RAD
-        // does not keep.
-        warn_inert_in_mode(
-            "RAD-input mode (--rad)",
-            Some(("configures", "configure")),
-            "the alignment error model, and a RAD holds no CIGARs or qualities",
-            &[
-                ("--errorModel", args.error_model),
-                ("--noErrorModel", args.no_error_model),
-                ("--numErrorBins", args.num_error_bins.is_some()),
-            ],
-        );
-        // The input *is* the RAD; the flags that would place or shape a new
-        // one have nothing to act on (#1140).
-        warn_inert_in_mode(
-            "RAD-input mode (--rad)",
-            Some(("shapes", "shape")),
-            "an intermediate RAD, and the --rad file is the input",
-            &[
-                ("--writeRad", args.write_rad.is_some()),
-                ("--keepRad", args.keep_rad),
-                ("--radScratchDir", args.rad_scratch_dir.is_some()),
-                ("--radCompress", args.rad_compress.is_some()),
-                ("--noCompressRad", args.no_compress_rad),
-            ],
-        );
-        warn_unsupported_mapping_output(
-            &args.write_mappings,
-            &args.write_bam,
-            "RAD-input mode (--rad)",
-            "a RAD carries no read names or sequences, so SAM/BAM records cannot be reconstructed",
-        );
-        // Fail on an unwritable output directory *before* reading the RAD and
-        // running the EM, as the reads, alignment and genome-projection drivers
-        // already do. Without this the run did the whole job and then discarded
-        // it: on the 26M-fragment benchmark the failure arrived at 12.74 s
-        // against a 12.81 s successful run, i.e. after the entire inference,
-        // and the message named no path (#1162).
-        //
-        // `aux_info` rather than the output directory alone, because that is the
-        // one the write actually failed on. Creating only the parent would still
-        // succeed for an existing-but-read-only `-o`, which is the more likely
-        // way to hit this than a missing parent.
-        let aux_dir = args.output.join("aux_info");
-        std::fs::create_dir_all(&aux_dir).with_context(|| {
-            format!(
-                "creating output directory {} (needed before quantification; \
-                 check that it is writable)",
-                args.output.display()
-            )
-        })?;
-        // The RAD reuses alignment mode's inference/output; AlignQuantOptions
-        // carries the relevant knobs (lib type, EM/VBEM, score-exp, FLD prior,
-        // bootstrap/Gibbs). `bam` is unused by the RAD path.
-        let mut opts = AlignQuantOptions::new(rad_path.clone(), args.output);
-        opts.lib_type = args.lib_type;
-        opts.em.use_vbem = use_vbem;
-        opts.range_factorization_bins = range_factorization_bins;
-        // Bias correction from RAD: seq/GC use the reference at each fragment's
-        // recorded position (the transcriptome `-t`), positional uses only the RAD.
-        opts.transcripts = args.targets;
-        opts.seq_bias = args.seq_bias;
-        opts.gc_bias = args.gc_bias;
-        opts.pos_bias = args.pos_bias;
-        opts.bias_seed_em_iters = args.bias_seed_em_iters;
-        opts.score_exp = args.score_exp.unwrap_or(1.0);
-        opts.incompat_prior = args.incompat_prior;
-        opts.em.vb_prior = vb_prior;
-        opts.em.per_nucleotide_prior = args.per_nucleotide_prior;
-        opts.em.accel = args.em_accel.into();
-        opts.em.bootstrap = bootstrap_mode(args.legacy_bootstraps);
-        apply_stop_rule(&mut opts.em, args.stop_rule);
-        opts.sig_digits = args.sig_digits;
-        opts.fld_mean = args.fld_mean.unwrap_or(DEFAULT_FLD_MEAN);
-        opts.fld_sd = args.fld_sd.unwrap_or(DEFAULT_FLD_SD);
-        opts.fld_max = args.fld_max.unwrap_or(DEFAULT_FLD_MAX);
-        opts.fld_policy = args.fld_policy.into();
-        // Only what the user actually typed, so a plain requant is not warned
-        // about flags it inherited (see `warn_baked_fld_overrides`).
-        opts.explicit_fld_args = ExplicitFldArgs {
-            mean: args.fld_mean.is_some(),
-            sd: args.fld_sd.is_some(),
-            max: args.fld_max.is_some(),
-        };
-        opts.skip_quant = args.skip_quant;
-        opts.model_single_frag_prob = !args.no_single_frag_prob;
-        opts.hard_filter = args.hard_filter;
-        // A RAD records orphan placements, so the flag that governs them means
-        // something here — without this, requantifying a RAD contradicted the
-        // `-a` run that wrote it (#1140).
-        opts.discard_orphans = args.discard_orphans;
-        opts.dump_eq = args.dump_eq;
-        opts.dump_eq_weights = args.dump_eq_weights;
-        opts.dump_bias_models = args.dump_bias_models;
-        // The GC/bias shape knobs quantify_rad honours everywhere else; these
-        // four were the exact requant_options omission recurring in this block
-        // (#1140): --gcBias was wired while its tuning flags silently stayed
-        // at defaults.
-        opts.gc_bins = args.num_gc_bins.unwrap_or(25);
-        opts.cond_gc_bins = args.conditional_gc_bins.unwrap_or(3);
-        opts.bias_speed_samp = args.bias_speed_samp.unwrap_or(5);
-        opts.no_bias_length_threshold = args.no_bias_length_threshold;
-        opts.no_length_correction = args.no_length_correction;
-        opts.no_effective_length_correction = args.no_effective_length_correction;
-        opts.no_frag_length_dist = args.no_frag_length_dist;
-        opts.num_bootstraps = args.num_bootstraps;
-        opts.num_gibbs_samples = args.num_gibbs_samples;
-        opts.thinning_factor = args.thinning_factor.unwrap_or(16);
-        remove_previous_quant_files(&opts.output_dir)?;
-        let res = quantify_rad(&opts, &rad_path).context("RAD-input quantification failed")?;
-        let pct = if res.num_processed > 0 {
-            100.0 * res.num_mapped as f64 / res.num_processed as f64
-        } else {
-            0.0
-        };
-        tracing::info!(
-            "{} fragments from RAD, {} quantified ({:.2}%); {} equivalence classes",
-            res.num_processed,
-            res.num_mapped,
-            pct,
-            res.num_eq_classes
-        );
-        // `--skipQuant` estimates no abundances; aggregating the zero rows to
-        // gene level would announce success over an empty result (#1140 — the
-        // deterministic reads driver already skipped it, the others wrote
-        // zeros silently).
-        if args.skip_quant && gene_map.is_some() {
-            tracing::info!(
-                "--skipQuant: gene-level aggregation (-g) skipped — no abundances were estimated"
-            );
-        } else if let Some(gm) = &gene_map {
-            write_gene_level(
-                &out_dir,
-                gm,
-                &res.quant_rows(),
-                &res.names,
-                &res.lengths,
-                &res.eff_lengths,
-                &res.tpm,
-                &res.counts,
-            )?;
-        }
-        return Ok(());
     }
+    // The alignment error model scores CIGARs and base qualities, which a RAD
+    // does not keep.
+    warn_inert_in_mode(
+        "RAD-input mode (--rad)",
+        Some(("configures", "configure")),
+        "the alignment error model, and a RAD holds no CIGARs or qualities",
+        &[
+            ("--errorModel", args.error_model),
+            ("--noErrorModel", args.no_error_model),
+            ("--numErrorBins", args.num_error_bins.is_some()),
+        ],
+    );
+    // The input *is* the RAD; the flags that would place or shape a new
+    // one have nothing to act on (#1140).
+    warn_inert_in_mode(
+        "RAD-input mode (--rad)",
+        Some(("shapes", "shape")),
+        "an intermediate RAD, and the --rad file is the input",
+        &[
+            ("--writeRad", args.write_rad.is_some()),
+            ("--keepRad", args.keep_rad),
+            ("--radScratchDir", args.rad_scratch_dir.is_some()),
+            ("--radCompress", args.rad_compress.is_some()),
+            ("--noCompressRad", args.no_compress_rad),
+        ],
+    );
+    warn_unsupported_mapping_output(
+        &args.write_mappings,
+        &args.write_bam,
+        "RAD-input mode (--rad)",
+        "a RAD carries no read names or sequences, so SAM/BAM records cannot be reconstructed",
+    );
+    RadSource::ExistingRad {
+        rad: args.rad.clone().expect("RAD-input mode has --rad"),
+        targets: args.targets.clone(),
+    }
+}
 
+/// Reads input (`-1/-2`, `-r`): salmon maps the reads itself, by selective
+/// alignment or (`--sketch`) pseudoalignment, writing the placements to an
+/// intermediate RAD.
+fn reads_source(args: &QuantArgs, nthreads: usize, quiet: bool) -> Result<RadSource> {
     // Reads (selective-alignment / pseudoalignment) mode.
     // `-2` alone is reads input with a missing half, not "no reads": the generic
     // message below sent users hunting for an input they had already typed. The
@@ -2749,6 +2446,45 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
         !args.mates1.is_empty() || !args.unmated.is_empty(),
         "no reads provided: pass -1/-2 (paired), -r (single-end), -a (BAM), or --rad (RAD)"
     );
+    warn_inert_in_reads_mode(args);
+    anyhow::ensure!(
+        args.mates1.len() == args.mates2.len(),
+        "the number of -1 and -2 files must match"
+    );
+    let index = args
+        .index
+        .clone()
+        .context("reads mode requires -i/--index")?;
+    if args.targets.is_some() {
+        // Accepted-but-inert flags must say so (#1140). Both reads paths ignore
+        // `-t`: bias correction loads the reference sequences from the index
+        // (which carries them by construction), and the alignment error model
+        // it enables belongs to alignment input (`-a`).
+        tracing::warn!(
+            "-t/--targets is ignored in reads mode: bias correction uses the index's own \
+             reference sequences, and the alignment error model applies only to -a input"
+        );
+    }
+    let mut map = map_options(args, index, nthreads)?;
+    warn_unsupported_fld_policy(args.fld_policy, "reads mode");
+
+    // The mapping spinner: handed to the driver so it stops when mapping
+    // does, rather than spinning frozen through quantification.
+    let progress = Arc::new(ProgressCounters::default());
+    let spinner = if !quiet && !args.no_progress && std::io::stderr().is_terminal() {
+        map.progress = Some(progress.clone());
+        Some(ProgressGuard::start(progress))
+    } else {
+        None
+    };
+    Ok(RadSource::Reads {
+        map: Box::new(map),
+        spinner,
+    })
+}
+
+/// Name the flags reads mode cannot act on, each group with its reason.
+fn warn_inert_in_reads_mode(args: &QuantArgs) {
     // Alignment-input knobs have nothing to act on when salmon does its own
     // mapping. Their help text says "alignment mode", but saying it only in the
     // help means a user who passes one here learns nothing.
@@ -2845,27 +2581,16 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
             ],
         );
     }
-    anyhow::ensure!(
-        args.mates1.len() == args.mates2.len(),
-        "the number of -1 and -2 files must match"
-    );
-    let index = args.index.context("reads mode requires -i/--index")?;
-    if args.targets.is_some() {
-        // Accepted-but-inert flags must say so (#1140). Both reads paths ignore
-        // `-t`: bias correction loads the reference sequences from the index
-        // (which carries them by construction), and the alignment error model
-        // it enables belongs to alignment input (`-a`).
-        tracing::warn!(
-            "-t/--targets is ignored in reads mode: bias correction uses the index's own \
-             reference sequences, and the alignment error model applies only to -a input"
-        );
-    }
+}
 
-    let mut opts = QuantOptions::new(index, args.output);
-    opts.mates1 = args.mates1;
-    opts.mates2 = args.mates2;
-    opts.unmated = args.unmated;
-    opts.lib_type = args.lib_type;
+/// The mapping pass's options, from the command line: the read files and
+/// index, the mapper's configuration, and the mapping outputs. (Inference
+/// flags are not here; see [`inference_options`].)
+fn map_options(args: &QuantArgs, index: PathBuf, nthreads: usize) -> Result<MapOptions> {
+    let mut opts = MapOptions::new(index, args.output.clone());
+    opts.mates1 = args.mates1.clone();
+    opts.mates2 = args.mates2.clone();
+    opts.unmated = args.unmated.clone();
     // 0 means "all cores" further down, so it stays 0; anything else takes the cap.
     opts.num_threads = if args.threads == 0 { 0 } else { nthreads };
     opts.decoder = piscem_rs::io::calibrate::DecoderPreference::parse(
@@ -2880,35 +2605,15 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     opts.thread_policy = args.thread_policy.clone();
     opts.sketch = args.sketch;
     opts.sketch_strict_orphan = args.sketch_strict_orphans;
-    opts.em.use_vbem = use_vbem;
-    opts.range_factorization_bins = range_factorization_bins;
-    opts.incompat_prior = args.incompat_prior;
-    opts.dump_eq = args.dump_eq;
-    opts.dump_eq_weights = args.dump_eq_weights;
     opts.write_unmapped_names = args.write_unmapped_names;
-    opts.write_mappings = args.write_mappings;
-    opts.write_bam = args.write_bam;
+    opts.write_mappings = args.write_mappings.clone();
+    opts.write_bam = args.write_bam.clone();
     opts.bam_compress_threads = args.bam_compress_threads;
-    opts.write_rad = args.write_rad;
-    opts.seq_bias = args.seq_bias;
-    opts.gc_bias = args.gc_bias;
-    opts.pos_bias = args.pos_bias;
-    opts.bias_seed_em_iters = args.bias_seed_em_iters;
-    opts.dump_bias_models = args.dump_bias_models;
-    // RAD chunk compression (only consumed when a RAD is actually written:
-    // --writeRad output or the --deterministic intermediate). --noCompressRad
-    // overrides --radCompress.
+    // RAD chunk compression; --noCompressRad overrides --radCompress.
     opts.rad_codec = rad_codec_from_args(
         args.no_compress_rad,
         args.rad_compress.as_deref().unwrap_or("lz4"),
     )?;
-    opts.num_bootstraps = args.num_bootstraps;
-    opts.num_gibbs_samples = args.num_gibbs_samples;
-    opts.thinning_factor = args.thinning_factor.unwrap_or(16);
-    opts.no_length_correction = args.no_length_correction;
-    opts.no_effective_length_correction = args.no_effective_length_correction;
-    opts.model_single_frag_prob = !args.no_single_frag_prob;
-    opts.no_frag_length_dist = args.no_frag_length_dist;
     opts.map_config.align.min_score_fraction = args.min_score_fraction.unwrap_or(0.65);
     opts.map_config.pair.orphan_chain_sub_thresh = args.orphan_chain_sub_thresh.unwrap_or(0.0);
     opts.map_config.align.full_length_alignment = args.full_length_alignment;
@@ -2922,7 +2627,9 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     opts.map_config.pair.orphans_require_unmapped_mate = args.orphans_require_unmapped_mate;
     opts.map_config.align.softclip = args.softclip;
     opts.map_config.align.softclip_overhangs = args.softclip_overhangs;
-    opts.map_config.score.score_exp = args.score_exp.unwrap_or(1.0);
+    opts.map_config.align.softclip_penalty = args
+        .softclip_penalty
+        .unwrap_or(salmon_map::DEFAULT_SOFTCLIP_PENALTY);
     // mapping policy (Tier 2): all default to the prior hardcoded behavior
     opts.map_config.recover_orphans = args.recover_orphans;
     if args.discard_orphans_quasi {
@@ -2930,26 +2637,28 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
     }
     opts.map_config.score.decoy_thresh = args.decoy_threshold.unwrap_or(1.0);
     opts.map_config.score.min_aln_prob = args.min_aln_prob.unwrap_or(1e-5);
-    opts.map_config.score.hard_filter = args.hard_filter;
     opts.map_config.score.allow_decoy_orphans = args.allow_decoy_orphans;
     // chaining sub-optimality thresholds (Tier 2)
     opts.map_config.collect.chain.chain_subopt_thresh =
         args.pre_merge_chain_sub_thresh.unwrap_or(0.8);
     opts.map_config.pair.post_merge_chain_sub_thresh =
         args.post_merge_chain_sub_thresh.unwrap_or(0.0);
-    // model toggles (Tier 2)
-    opts.bias_speed_samp = args.bias_speed_samp.unwrap_or(5);
-    opts.no_bias_length_threshold = args.no_bias_length_threshold;
-    opts.gc_bins = args.num_gc_bins.unwrap_or(25);
-    opts.cond_gc_bins = args.conditional_gc_bins.unwrap_or(3);
-    opts.skip_quant = args.skip_quant;
     opts.map_config.seed_mode = seed_mode(args.unimems, args.refmems, args.sparse_seeds);
     // alignment scoring (selective alignment)
     opts.map_config.align.match_score = args.ma.unwrap_or(2) as i8;
     opts.map_config.align.mismatch_pen = args.mp.unwrap_or(4).unsigned_abs() as i8;
     opts.map_config.align.gap_open_pen = args.go.unwrap_or(6) as i8;
     opts.map_config.align.gap_extend_pen = args.ge.unwrap_or(2) as i8;
+    warn_inert_under_sketch(args);
+    // chaining consensus + repetitive-hit guard
+    opts.map_config.collect.consensus_fraction = 1.0 - args.consensus_slack.unwrap_or(0.35);
+    opts.map_config.collect.max_hit_occ = args.max_occs_per_hit.unwrap_or(1000);
+    opts.max_read_occ = args.max_read_occ.unwrap_or(250);
+    Ok(opts)
+}
 
+/// Name the mapper flags that the selected mapping algorithm ignores.
+fn warn_inert_under_sketch(args: &QuantArgs) {
     // The sketch (pseudoalignment) path computes no alignment scores, uses its
     // own hardcoded seeding, and governs orphans solely through
     // `--sketchStrictOrphans` — so every selective-alignment knob below is
@@ -2982,6 +2691,7 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
             ("--recoverOrphans", args.recover_orphans),
             ("--softclip", args.softclip),
             ("--softclipOverhangs", args.softclip_overhangs),
+            ("--softclipPenalty", args.softclip_penalty.is_some()),
             ("--hardFilter", args.hard_filter),
             ("--minAlnProb", args.min_aln_prob.is_some()),
             ("--scoreExp", args.score_exp.is_some()),
@@ -3014,45 +2724,16 @@ fn run_quant(args: QuantArgs, quiet: bool) -> Result<()> {
              governs orphans via --discardOrphansQuasi / --orphansRequireUnmappedMate"
         );
     }
-    // chaining consensus + repetitive-hit guard
-    opts.map_config.collect.consensus_fraction = 1.0 - args.consensus_slack.unwrap_or(0.35);
-    opts.map_config.collect.max_hit_occ = args.max_occs_per_hit.unwrap_or(1000);
-    // inference + fragment-length-distribution knobs
-    opts.em.vb_prior = vb_prior;
-    opts.em.per_nucleotide_prior = args.per_nucleotide_prior;
-    opts.em.accel = args.em_accel.into();
-    opts.em.bootstrap = bootstrap_mode(args.legacy_bootstraps);
-    apply_stop_rule(&mut opts.em, args.stop_rule);
-    opts.sig_digits = args.sig_digits;
-    opts.max_read_occ = args.max_read_occ.unwrap_or(250);
-    opts.fld_mean = args.fld_mean.unwrap_or(DEFAULT_FLD_MEAN);
-    opts.fld_sd = args.fld_sd.unwrap_or(DEFAULT_FLD_SD);
-    opts.fld_max = args.fld_max.unwrap_or(DEFAULT_FLD_MAX);
-    opts.fld_prior_user_supplied = args.fld_mean.is_some() || args.fld_sd.is_some();
-    warn_unsupported_fld_policy(args.fld_policy, "reads mode");
-
-    // Deterministic mode — map once to an intermediate RAD, then quantify from
-    // it with a fixed FLD (byte-identical output at any thread count, no second
-    // mapping pass).
-    let rad_out = opts.write_rad.take(); // honour an explicit --writeRad path
-                                         // The phase-1 mapping spinner: handed into the driver so it stops when
-                                         // phase 1 does, rather than spinning frozen through phase 2.
-    let progress = Arc::new(ProgressCounters::default());
-    let spinner = if !quiet && !args.no_progress && std::io::stderr().is_terminal() {
-        opts.progress = Some(progress.clone());
-        Some(ProgressGuard::start(progress))
-    } else {
-        None
-    };
-    run_deterministic(
-        opts,
-        rad_out,
-        args.rad_scratch_dir.as_deref(),
-        args.keep_rad,
-        gene_map.as_ref(),
-        &out_dir,
-        spinner,
-    )
+    if !args.sketch {
+        if let Some(msg) = softclip_inert_message(
+            args.full_length_alignment,
+            args.softclip,
+            args.softclip_overhangs,
+            args.softclip_penalty.is_some(),
+        ) {
+            tracing::warn!("{msg}");
+        }
+    }
 }
 
 /// Shown when a legacy C++ invocation uses a removed/renamed option or
@@ -3138,9 +2819,8 @@ fn main() -> Result<()> {
 /// merges its diagnostics into, and it is what the exit code should agree with.
 fn fail_on_error_diagnostics(out_dir: &std::path::Path) -> Result<()> {
     let path = out_dir.join("aux_info").join("meta_info.json");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Ok(());
-    };
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("reading run diagnostics from {}", path.display()))?;
     let meta: serde_json::Value =
         serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))?;
     let errors: Vec<&str> = meta["diagnostics"]
@@ -3485,6 +3165,33 @@ mod tests {
     /// transcript a prior of about 20 reads); a given value is used as is in
     /// either unit, and the library default matches the CLI's.
     #[test]
+    fn softclip_flags_warn_where_they_do_nothing() {
+        // Honoured: no message.
+        assert_eq!(softclip_inert_message(false, true, false, true), None);
+        assert_eq!(softclip_inert_message(false, false, true, false), None);
+        assert_eq!(softclip_inert_message(true, false, false, false), None);
+        // Full-length alignment ignores every clip flag, named in order.
+        let m = softclip_inert_message(true, true, true, false).unwrap();
+        assert!(
+            m.starts_with(
+                "--softclip, --softclipOverhangs have no effect with --fullLengthAlignment"
+            ),
+            "{m}"
+        );
+        let m = softclip_inert_message(true, false, false, true).unwrap();
+        assert!(
+            m.starts_with("--softclipPenalty has no effect with --fullLengthAlignment"),
+            "{m}"
+        );
+        // The penalty prices only --softclip.
+        let m = softclip_inert_message(false, false, true, true).unwrap();
+        assert!(
+            m.starts_with("--softclipPenalty has no effect without --softclip"),
+            "{m}"
+        );
+    }
+
+    #[test]
     fn vb_prior_default_depends_on_its_unit() {
         let prior = |extra: &[&str]| {
             let a = quant_args(extra).unwrap();
@@ -3538,112 +3245,321 @@ mod tests {
         );
     }
 
-    use std::path::Path;
-
-    /// Every knob phase 2 can honour has to survive the hand-off, and the only
-    /// way to be sure is to check them one by one.
+    /// Every inference flag has to reach [`InferenceOptions`], and the only way
+    /// to be sure is to check them one by one.
     ///
-    /// A forgotten field is invisible at runtime: the requant runs with the
-    /// default, the run succeeds, and the flag the user passed did nothing.
-    /// `--biasSpeedSamp` and `--noBiasLengthThreshold` were dropped exactly that
-    /// way (COMBINE-lab/salmon#1140), and `--initUniform` never reached reads
-    /// mode at all. Each value below is deliberately different from the
-    /// `AlignQuantOptions` default, so a field that is not forwarded fails here
-    /// rather than merely looking plausible.
+    /// A forgotten field is invisible at runtime: the run uses the default,
+    /// succeeds, and the flag the user passed did nothing. `--biasSpeedSamp`
+    /// and `--noBiasLengthThreshold` were dropped exactly that way when each
+    /// input mode forwarded its own copy (COMBINE-lab/salmon#1140). There is one
+    /// forwarding function now, so this one test covers every mode. Each value
+    /// below is deliberately different from the `InferenceOptions` default, so
+    /// a field that is not forwarded fails here rather than merely looking
+    /// plausible.
     #[test]
-    fn deterministic_requant_forwards_every_supported_knob() {
-        let mut map_opts = QuantOptions::new(PathBuf::from("idx"), PathBuf::from("out"));
-        map_opts.lib_type = "ISR".to_string();
-        map_opts.em.vb_prior = 0.017;
-        map_opts.em.use_vbem = false;
-        map_opts.range_factorization_bins = 7;
-        map_opts.seq_bias = true;
-        map_opts.gc_bias = true;
-        map_opts.pos_bias = true;
-        map_opts.bias_seed_em_iters = 13;
-        map_opts.map_config.score.score_exp = 1.75;
-        map_opts.incompat_prior = 1e-7;
-        map_opts.sig_digits = 5;
-        map_opts.fld_mean = 271.0;
-        map_opts.fld_sd = 33.0;
-        map_opts.fld_max = 777;
-        map_opts.fld_prior_user_supplied = true;
-        map_opts.gc_bins = 17;
-        map_opts.cond_gc_bins = 5;
-        map_opts.num_bootstraps = 11;
-        map_opts.num_gibbs_samples = 23;
-        map_opts.thinning_factor = 9;
-        map_opts.bias_speed_samp = 25;
-        map_opts.no_bias_length_threshold = true;
-        map_opts.dump_eq = true;
-        map_opts.dump_eq_weights = true;
-        map_opts.dump_bias_models = true;
-        map_opts.model_single_frag_prob = false;
-        map_opts.no_length_correction = true;
-        map_opts.no_effective_length_correction = true;
-        map_opts.no_frag_length_dist = true;
+    fn inference_options_forward_every_flag() {
+        let args = quant_args(&[
+            "--useEM",
+            "--vbPrior",
+            "0.017",
+            "--perNucleotidePrior",
+            "--emAccel",
+            "squarem",
+            "--legacyBootstraps",
+            "--stopRule",
+            "projected",
+            "--rangeFactorizationBins",
+            "7",
+            "--scoreExp",
+            "1.75",
+            "--hardFilter",
+            "--incompatPrior",
+            "1e-7",
+            "--discardOrphans",
+            "--noSingleFragProb",
+            "--noFragLengthDist",
+            "--noLengthCorrection",
+            "--noEffectiveLengthCorrection",
+            "--seqBias",
+            "--gcBias",
+            "--posBias",
+            "--biasSeedEMIters",
+            "13",
+            "--biasSpeedSamp",
+            "25",
+            "--noBiasLengthThreshold",
+            "--numGCBins",
+            "17",
+            "--conditionalGCBins",
+            "5",
+            "--dumpBiasModels",
+            "--fldMean",
+            "271",
+            "--fldSD",
+            "33",
+            "--fldMax",
+            "777",
+            "--fldPolicy",
+            "derive",
+            "--numBootstraps",
+            "11",
+            "--thinningFactor",
+            "9",
+            "--dumpEq",
+            "--dumpEqWeights",
+            "--sigDigits",
+            "5",
+            "--skipQuant",
+        ])
+        .unwrap();
+        let q = inference_options(&args);
+        let d = InferenceOptions::new("A");
 
-        let q = requant_options(
-            &map_opts,
-            Path::new("inter.rad"),
-            Path::new("out"),
-            Some(PathBuf::from("targets.fa")),
-        );
-
-        assert_eq!(q.bam, PathBuf::from("inter.rad"));
-        assert_eq!(q.output_dir, PathBuf::from("out"));
-        assert_eq!(q.lib_type, "ISR");
-        assert_eq!(q.em.vb_prior, 0.017);
+        assert_eq!(q.lib_type, "A");
         assert!(!q.em.use_vbem);
+        assert_eq!(q.em.vb_prior, 0.017);
+        assert!(q.em.per_nucleotide_prior && !d.em.per_nucleotide_prior);
+        assert_eq!(q.em.accel, EmAccel::Squarem);
+        assert_ne!(d.em.accel, EmAccel::Squarem);
+        assert_eq!(q.em.bootstrap, salmon_quant::BootstrapMode::Legacy);
+        assert_ne!(d.em.bootstrap, salmon_quant::BootstrapMode::Legacy);
+        // plain EM's own default is the global rule
+        assert_eq!(q.em.em_stop, EmStop::Projected);
+        assert_ne!(d.em.em_stop, EmStop::Projected);
         assert_eq!(q.range_factorization_bins, 7);
-        assert_eq!(q.transcripts, Some(PathBuf::from("targets.fa")));
+        assert_eq!(q.score_exp, 1.75);
+        assert!(q.hard_filter);
+        assert_eq!(q.incompat_prior, 1e-7);
+        assert!(q.discard_orphans);
+        assert!(!q.model_single_frag_prob);
+        assert!(q.no_frag_length_dist);
+        assert!(q.no_length_correction);
+        assert!(q.no_effective_length_correction);
         assert!(q.seq_bias && q.gc_bias && q.pos_bias);
         assert_eq!(q.bias_seed_em_iters, 13);
-        assert_eq!(q.score_exp, 1.75);
-        assert_eq!(q.incompat_prior, 1e-7);
-        assert_eq!(q.sig_digits, 5);
+        assert_eq!(q.bias_speed_samp, 25);
+        assert!(q.no_bias_length_threshold);
+        assert_eq!(q.gc_bins, 17);
+        assert_eq!(q.cond_gc_bins, 5);
+        assert!(q.dump_bias_models);
         assert_eq!(q.fld_mean, 271.0);
         assert_eq!(q.fld_sd, 33.0);
         assert_eq!(q.fld_max, 777);
-        assert!(q.fld_prior_user_supplied);
-        assert_eq!(q.gc_bins, 17);
-        assert_eq!(q.cond_gc_bins, 5);
+        assert_eq!(q.fld_policy, FldPolicy::Derive);
+        assert!(q.explicit_fld_args.mean && q.explicit_fld_args.sd && q.explicit_fld_args.max);
         assert_eq!(q.num_bootstraps, 11);
-        assert_eq!(q.num_gibbs_samples, 23);
-        assert_eq!(q.thinning_factor, 9);
-        assert_eq!(q.bias_speed_samp, 25);
-        assert!(q.no_bias_length_threshold);
+        assert_eq!(q.thinning_factor, Some(9));
+        assert_eq!(q.thinning(), 9);
         assert!(q.dump_eq);
         assert!(q.dump_eq_weights);
-        assert!(q.dump_bias_models);
-        assert!(!q.model_single_frag_prob);
-        assert!(q.no_length_correction);
-        assert!(q.no_effective_length_correction);
-        assert!(q.no_frag_length_dist);
+        assert_eq!(q.sig_digits, 5);
+        assert!(q.skip_quant);
+
+        // The two posterior samplers are mutually exclusive on the command
+        // line, so the Gibbs count and the library type get a parse of their own.
+        let args = quant_args(&[
+            "--numGibbsSamples",
+            "23",
+            "--meta",
+            "--posteriorSampler",
+            "nuts",
+        ])
+        .unwrap();
+        let q = inference_options(&args);
+        assert_eq!(q.num_gibbs_samples, 23);
+        assert_eq!(q.posterior_sampler, PosteriorSampler::Nuts);
+        // no explicit --thinningFactor: the engine's default, resolved in one place
+        assert_eq!(q.thinning_factor, None);
+        assert_eq!(q.thinning(), PosteriorSampler::Nuts.default_thinning());
+        assert_eq!(q.gibbs_options().thinning, 1);
+        assert_eq!(q.gibbs_options().sampler, PosteriorSampler::Nuts);
+        assert_eq!(q.gibbs_prior, None);
+        assert_eq!(q.seed, 0);
+        assert!(!q.em.use_vbem);
+        assert_eq!(q.range_factorization_bins, 0);
+        let args = quant_args(&[
+            "--numGibbsSamples",
+            "23",
+            "--gibbsPrior",
+            "0.75",
+            "--seed",
+            "42",
+        ])
+        .unwrap();
+        let q = inference_options(&args);
+        assert_eq!(q.seed, 42);
+        assert_eq!(q.gibbs_prior, Some(0.75));
+        assert_eq!(q.gibbs_options().prior, 0.75);
+        assert!(q.gibbs_options().per_transcript_prior);
+        let mut argv = vec![
+            "salmon", "quant", "-i", "idx", "-l", "ISR", "-r", "r.fq", "-o", "out",
+        ];
+        argv.extend_from_slice(&["--numGibbsSamples", "2"]);
+        let Command::Quant(args) = Cli::try_parse_from(argv).unwrap().command else {
+            unreachable!("parsed a non-quant subcommand")
+        };
+        assert_eq!(inference_options(&args).lib_type, "ISR");
     }
 
-    /// The three knobs #1140 found dropped, checked against a default request
-    /// rather than against each other: with none of them set, phase 2 must see
-    /// the `AlignQuantOptions` defaults, so the test above is measuring
-    /// forwarding and not a coincidence.
+    /// With no inference flag given, the run must see the `InferenceOptions`
+    /// defaults (and salmon's default VB prior), so the test above is
+    /// measuring forwarding and not a coincidence.
     #[test]
-    fn deterministic_requant_leaves_unset_knobs_at_their_defaults() {
-        let map_opts = QuantOptions::new(PathBuf::from("idx"), PathBuf::from("out"));
-        let defaults = AlignQuantOptions::new(PathBuf::from("inter.rad"), PathBuf::from("out"));
-        let q = requant_options(&map_opts, Path::new("inter.rad"), Path::new("out"), None);
-        assert_eq!(q.bias_speed_samp, defaults.bias_speed_samp);
-        assert_eq!(
-            q.no_bias_length_threshold,
-            defaults.no_bias_length_threshold
-        );
-        assert_eq!(q.dump_eq, defaults.dump_eq);
-        assert_eq!(q.dump_eq_weights, defaults.dump_eq_weights);
-        assert_eq!(q.no_length_correction, defaults.no_length_correction);
+    fn inference_options_leave_unset_flags_at_their_defaults() {
+        let q = inference_options(&quant_args(&[]).unwrap());
+        let d = InferenceOptions::new("A");
+        // VBEM is the command line's default optimizer (the library's is EM).
+        assert!(q.em.use_vbem);
+        assert_eq!(q.em.vb_prior, DEFAULT_VB_PRIOR);
+        assert_eq!(q.em.accel, d.em.accel);
+        assert_eq!(q.em.bootstrap, d.em.bootstrap);
+        assert_eq!(q.range_factorization_bins, d.range_factorization_bins);
+        assert_eq!(q.score_exp, d.score_exp);
+        assert_eq!(q.hard_filter, d.hard_filter);
+        assert_eq!(q.incompat_prior, d.incompat_prior);
+        assert_eq!(q.discard_orphans, d.discard_orphans);
+        assert_eq!(q.model_single_frag_prob, d.model_single_frag_prob);
+        assert_eq!(q.no_frag_length_dist, d.no_frag_length_dist);
+        assert_eq!(q.no_length_correction, d.no_length_correction);
         assert_eq!(
             q.no_effective_length_correction,
-            defaults.no_effective_length_correction
+            d.no_effective_length_correction
         );
-        assert_eq!(q.no_frag_length_dist, defaults.no_frag_length_dist);
+        assert_eq!(
+            (q.seq_bias, q.gc_bias, q.pos_bias),
+            (d.seq_bias, d.gc_bias, d.pos_bias)
+        );
+        assert_eq!(q.bias_seed_em_iters, d.bias_seed_em_iters);
+        assert_eq!(q.bias_speed_samp, d.bias_speed_samp);
+        assert_eq!(q.no_bias_length_threshold, d.no_bias_length_threshold);
+        assert_eq!((q.gc_bins, q.cond_gc_bins), (d.gc_bins, d.cond_gc_bins));
+        assert_eq!(q.dump_bias_models, d.dump_bias_models);
+        assert_eq!(
+            (q.fld_mean, q.fld_sd, q.fld_max),
+            (d.fld_mean, d.fld_sd, d.fld_max)
+        );
+        assert_eq!(q.fld_policy, d.fld_policy);
+        assert_eq!(q.explicit_fld_args, d.explicit_fld_args);
+        assert_eq!(q.num_bootstraps, d.num_bootstraps);
+        assert_eq!(q.num_gibbs_samples, d.num_gibbs_samples);
+        assert_eq!(q.thinning_factor, d.thinning_factor);
+        assert_eq!(q.thinning(), 16);
+        assert_eq!(q.posterior_sampler, d.posterior_sampler);
+        assert_eq!(q.gibbs_prior, d.gibbs_prior);
+        assert_eq!(q.seed, d.seed);
+        assert_eq!(
+            (q.dump_eq, q.dump_eq_weights),
+            (d.dump_eq, d.dump_eq_weights)
+        );
+        assert_eq!(q.sig_digits, d.sig_digits);
+        assert_eq!(q.skip_quant, d.skip_quant);
+    }
+
+    /// An engine that cannot sample the resolved prior is refused up front,
+    /// with the explanation; nothing is checked when no samples are drawn.
+    #[test]
+    fn posterior_sampler_prior_is_checked_up_front() {
+        let check = |extra: &[&str]| {
+            check_posterior_sampler(&inference_options(&quant_args(extra).unwrap()))
+        };
+        const NUTS: [&str; 4] = ["--posteriorSampler", "nuts", "--numGibbsSamples", "10"];
+        let nuts = |extra: &[&str]| check(&[&NUTS[..], extra].concat());
+        // VBEM per transcript: max(1, vbPrior) is always supported
+        assert!(nuts(&["--vbPrior", "0.01"]).is_ok());
+        // plain EM (--useEM / --meta): 1e-3
+        let e = nuts(&["--useEM"]).unwrap_err();
+        assert!(e.to_string().contains("--useEM"), "{e}");
+        assert!(nuts(&["--meta"]).is_err());
+        // per nucleotide at the default 1e-5
+        let e = nuts(&["--perNucleotidePrior"]).unwrap_err();
+        assert!(e.to_string().contains("--perNucleotidePrior"), "{e}");
+        assert!(nuts(&["--perNucleotidePrior", "--vbPrior", "0.5"]).is_ok());
+        // nothing drawn, nothing to check
+        assert!(check(&["--posteriorSampler", "nuts", "--useEM"]).is_ok());
+        assert!(nuts(&["--useEM", "--skipQuant"]).is_ok());
+        // Gibbs samples any prior
+        assert!(check(&["--numGibbsSamples", "10", "--useEM"]).is_ok());
+        assert!(check(&["--numGibbsSamples", "10", "--perNucleotidePrior"]).is_ok());
+        // --gibbsPrior replaces the derived prior for the check too: it lets nuts
+        // run under plain EM or a per-nucleotide prior, and is itself held to
+        // the floor (Gibbs samples any positive prior).
+        for a in ["0.05", "0.1", "0.15", "0.25", "0.4999"] {
+            assert!(nuts(&["--gibbsPrior", a]).is_ok());
+            assert!(nuts(&["--useEM", "--gibbsPrior", a]).is_ok());
+            assert!(nuts(&["--perNucleotidePrior", "--vbPrior", a]).is_err());
+        }
+        assert!(nuts(&["--useEM", "--gibbsPrior", "0.5"]).is_ok());
+        assert!(nuts(&["--perNucleotidePrior", "--gibbsPrior", "1.0"]).is_ok());
+        let e = nuts(&["--gibbsPrior", "0.04"]).unwrap_err();
+        assert!(e.to_string().contains("--gibbsPrior 0.04"), "{e}");
+        assert!(check(&["--numGibbsSamples", "10", "--useEM", "--gibbsPrior", "0.01"]).is_ok());
+    }
+
+    /// An explicit `--gibbsPrior` no sampler can represent is an argument
+    /// error, whatever else the run asks for; the largest value below the
+    /// limit is not.
+    #[test]
+    fn gibbs_prior_at_or_above_the_f64_integer_limit_is_refused() {
+        let check = |extra: &[&str]| check_quant_args(&quant_args(extra).unwrap());
+        for p in ["1e308", "9007199254740992", "1e16"] {
+            let e = check(&["--numGibbsSamples", "2", "--gibbsPrior", p]).unwrap_err();
+            assert!(e.to_string().contains("--gibbsPrior"), "{e}");
+            assert!(e.to_string().contains("2^53"), "{e}");
+            assert!(e.to_string().len() < 400, "{e}");
+            // refused on its face, with or without samples to draw
+            assert!(check(&["--gibbsPrior", p]).is_err());
+        }
+        assert!(check(&["--gibbsPrior", "1e308"])
+            .unwrap_err()
+            .to_string()
+            .contains("--gibbsPrior 1e308 "));
+        assert!(check(&["--numGibbsSamples", "2", "--gibbsPrior", "9007199254740991"]).is_ok());
+        assert!(check(&["--numGibbsSamples", "2", "--gibbsPrior", "0.5"]).is_ok());
+        // non-finite values never get this far
+        assert!(quant_args(&["--gibbsPrior", "inf"]).is_err());
+        assert!(quant_args(&["--gibbsPrior", "NaN"]).is_err());
+    }
+
+    /// The per-mode exceptions are few and deliberate: each mode switches off
+    /// exactly the flags it reports as inert, and nothing else.
+    #[test]
+    fn tailoring_switches_off_only_what_a_mode_cannot_act_on() {
+        let args = quant_args(&[
+            "--discardOrphans",
+            "--fldPolicy",
+            "prior",
+            "--fldMean",
+            "200",
+            "--gcBias",
+        ])
+        .unwrap();
+        let full = inference_options(&args);
+
+        let mut rad = full.clone();
+        tailor_to_input(&mut rad, InputMode::Rad);
+        assert!(rad.discard_orphans);
+        assert_eq!(rad.fld_policy, FldPolicy::Prior);
+        assert!(rad.explicit_fld_args.mean);
+
+        let mut reads = full.clone();
+        tailor_to_input(&mut reads, InputMode::Reads);
+        assert!(!reads.discard_orphans);
+        assert_eq!(reads.fld_policy, FldPolicy::Baked);
+        // a supplied prior is still known to be the user's, not the default
+        assert!(reads.explicit_fld_args.mean);
+
+        let mut aln = full.clone();
+        tailor_to_input(&mut aln, InputMode::Alignments);
+        assert!(aln.discard_orphans);
+        assert_eq!(aln.fld_policy, FldPolicy::Baked);
+        assert!(aln.explicit_fld_args.mean);
+        assert!(!aln.explicit_fld_args.sd);
+        assert!(!aln.explicit_fld_args.max);
+
+        for m in [&rad, &reads, &aln] {
+            assert!(m.gc_bias);
+            assert_eq!(m.fld_mean, 200.0);
+        }
     }
 
     /// `--writeSam` is a spelling of `--writeMappings`, giving SAM output a
@@ -3798,57 +3714,5 @@ mod tests {
         assert!(opts.ignore_tx_version);
         assert_eq!(opts.map.get("T1").map(String::as_str), Some("G1"));
         assert_eq!(opts.map.get("T2").map(String::as_str), Some("G1"));
-    }
-
-    /// The salmon-owned intermediate goes to the scratch dir (pid-suffixed so
-    /// concurrent runs sharing one scratch volume cannot collide) when given,
-    /// else under the output directory with the historical fixed name.
-    #[test]
-    fn intermediate_rad_path_placement() {
-        let tmp = tempfile::tempdir().unwrap();
-        let out = tmp.path().join("out");
-        let scratch = tmp.path().join("scratch");
-
-        let p = intermediate_rad_path(&out, None, "intermediate_mappings").unwrap();
-        assert_eq!(p, out.join("intermediate_mappings.rad"));
-
-        let p = intermediate_rad_path(&out, Some(&scratch), "intermediate_mappings").unwrap();
-        assert!(scratch.is_dir(), "scratch dir must be created");
-        assert_eq!(p.parent().unwrap(), scratch);
-        let name = p.file_name().unwrap().to_str().unwrap();
-        assert!(
-            name.starts_with("intermediate_mappings-") && name.ends_with(".rad"),
-            "pid-suffixed name, got {name}"
-        );
-        // The pid alone repeats across containers and nodes; the start time
-        // after it keeps two such runs apart.
-        let pid = format!("intermediate_mappings-{}-", std::process::id());
-        assert!(
-            name.strip_prefix(&pid)
-                .and_then(|r| r.strip_suffix(".rad"))
-                .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_hexdigit())),
-            "pid and start time in the name, got {name}"
-        );
-    }
-
-    /// After a failed pass, cleanup removes the finalized intermediate and any
-    /// `.partial-*` sibling, and touches nothing else in the directory.
-    #[test]
-    fn cleanup_intermediate_rad_removes_file_and_partials() {
-        let tmp = tempfile::tempdir().unwrap();
-        let rad = tmp.path().join("intermediate_mappings.rad");
-        let partial = tmp.path().join("intermediate_mappings.rad.partial-12345");
-        let bystander = tmp.path().join("quant.sf");
-        std::fs::write(&rad, b"x").unwrap();
-        std::fs::write(&partial, b"x").unwrap();
-        std::fs::write(&bystander, b"x").unwrap();
-
-        cleanup_intermediate_rad(&rad);
-        assert!(!rad.exists());
-        assert!(!partial.exists());
-        assert!(bystander.exists());
-
-        // Idempotent on an already-clean directory.
-        cleanup_intermediate_rad(&rad);
     }
 }

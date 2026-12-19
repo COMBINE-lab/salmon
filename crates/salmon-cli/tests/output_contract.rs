@@ -1,6 +1,6 @@
 //! End-to-end output-contract checks for the deterministic flow (#1140):
 //! decoy exclusion survives the full index → RAD → requant round trip,
-//! phase 2 preserves phase 1's invocation record, and single-end provenance
+//! `cmd_info.json` records the reads invocation, and single-end provenance
 //! tells the truth about where the FLD came from.
 
 use std::path::{Path, PathBuf};
@@ -114,8 +114,8 @@ fn deterministic_flow_honors_the_output_contract_with_decoys() {
         "--deterministic and default runs must emit the same quant.sf row set"
     );
 
-    // Phase 2 keeps phase 1's invocation record: the index and the read files
-    // stay in cmd_info.json instead of being clobbered by a RAD-centric one.
+    // The invocation record is the reads run's: cmd_info.json names the index
+    // and the read files, not the intermediate RAD that was quantified.
     let cmd_info = std::fs::read_to_string(det.join("cmd_info.json")).unwrap();
     assert!(
         cmd_info.contains("\"index\"") && cmd_info.contains("r1.fq"),
@@ -259,4 +259,77 @@ fn an_orphan_record_carries_its_own_strand() {
             assert_eq!(rec[9], seq, "{mode:?} {name}: SEQ");
         }
     }
+}
+
+/// An explicitly supplied single-end prior affects the weights assigned to
+/// placements near a transcript end. Saving and replaying the RAD must keep
+/// those weights even when the replay command supplies no prior flags.
+#[test]
+fn explicit_single_end_prior_survives_bam_to_rad_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let sam = root.join("input.sam");
+    let mut records =
+        String::from("@HD\tVN:1.6\tSO:queryname\n@SQ\tSN:a\tLN:500\n@SQ\tSN:b\tLN:500\n");
+    let seq = "C".repeat(50);
+    let qual = "I".repeat(50);
+    for i in 0..60 {
+        let mut add = |flag, name, pos| {
+            records.push_str(&format!(
+                "r{i:03}\t{flag}\t{name}\t{pos}\t60\t50M\t*\t0\t0\t{seq}\t{qual}\tAS:i:50\n"
+            ));
+        };
+        match i % 3 {
+            0 => add(0, "a", 1),
+            1 => add(0, "b", 1),
+            _ => {
+                add(0, "a", 1);
+                add(256, "b", 340);
+            }
+        }
+    }
+    std::fs::write(sam, records).unwrap();
+    let quant = |out: &str, args: &[&str]| {
+        let run = Command::new(SALMON)
+            .current_dir(root)
+            .args(["quant", "-p", "1", "-l", "U", "-o", out])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        std::fs::read(root.join(out).join("quant.sf")).unwrap()
+    };
+    let direct = quant(
+        "direct",
+        &[
+            "-a",
+            "input.sam",
+            "--writeRad",
+            "saved.rad",
+            "--fldMean",
+            "180",
+            "--fldSD",
+            "10",
+        ],
+    );
+    let replay = quant("replay", &["--rad", "saved.rad"]);
+    let explicit = quant(
+        "explicit",
+        &[
+            "--rad",
+            "saved.rad",
+            "--fldPolicy",
+            "prior",
+            "--fldMean",
+            "180",
+            "--fldSD",
+            "10",
+        ],
+    );
+    assert_eq!(direct, explicit);
+    assert_eq!(direct, replay);
 }

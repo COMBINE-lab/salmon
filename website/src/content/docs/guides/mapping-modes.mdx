@@ -29,6 +29,28 @@ Useful knobs:
 - `--orphanChainSubThresh`, `--postMergeChainSubThresh` — chain-pruning
   thresholds applied before alignment (see the note below).
 
+### Soft-clipping (off by default)
+
+By default every read base must align. Two flags relax that for the read ends
+outside the exact matches:
+
+- `--softclipOverhangs` clips only bases that run past a transcript's end, at no
+  cost. Use it when reads may extend past annotated ends, such as unannotated UTR
+  extensions or poly(A) tails. On simulated overhanging reads it cut abundance
+  error by about 5% and was neutral elsewhere.
+- `--softclip` also clips a read end that aligns poorly where the transcript
+  continues, charging `--softclipPenalty` (default `10`, five matches) for each
+  clip. Use it for reads with junk or low-quality tails. With no penalty
+  (`--softclipPenalty 0`, the behaviour of 2.13.0 and earlier), clipping is
+  free wherever isoforms differ near a read end. Reads then gain near-tied extra
+  transcripts, and more pre-mRNA reads map.
+
+Why both stay off: either one moves about 2% of reads on real data, and both
+make salmon about 5% slower, partly in alignment and partly in the extra
+equivalence classes they create. Adapter read-through does not need either flag: dovetail
+handling already clips it (see `--allowDovetail`). Both flags are ignored, with
+a warning, under `--fullLengthAlignment`.
+
 ## Sketch mode (`--sketch`)
 
 Alignment-free pseudoalignment[^kallisto]. salmon maps reads using

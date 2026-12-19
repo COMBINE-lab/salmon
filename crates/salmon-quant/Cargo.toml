@@ -16,6 +16,8 @@ salmon-model = { workspace = true }
 salmon-eqclass = { workspace = true }
 salmon-infer = { workspace = true }
 salmon-rad = { workspace = true }
+# the shared run options (`InferenceOptions`) and the output writer
+salmon-align = { workspace = true }
 piscem-rs = { workspace = true }
 paraseq = { workspace = true }
 thread-broker = { workspace = true }
@@ -27,12 +29,10 @@ tracing = { workspace = true }
 flate2 = { workspace = true }
 rayon = { workspace = true }
 crossbeam-channel = { workspace = true }
-noodles-bgzf = "0.52"
+noodles-bgzf = "0.54"
 
 [dev-dependencies]
 tempfile = { workspace = true }
-# the requant half of the two-phase pipeline, for end-to-end tests
-salmon-align = { workspace = true }
 noodles-bam = "0.98"
 noodles-sam = "0.93"
 # reading back RAD output in the end-to-end test

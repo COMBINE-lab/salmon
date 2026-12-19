@@ -72,6 +72,99 @@ pub fn asctime_now() -> String {
         .to_string()
 }
 
+/// The sibling path a RAD file is written to before it is finalized.
+///
+/// Keeping it next to the destination (rather than in a temp dir) means the
+/// final rename is within one filesystem, so it is atomic; a cross-device rename
+/// would degrade to a copy and reintroduce the partial-file window this exists
+/// to close. The pid keeps concurrent runs targeting the same output from
+/// colliding.
+#[doc(hidden)]
+pub fn rad_partial_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".partial-{}", std::process::id()));
+    path.with_file_name(name)
+}
+
+/// Names a staged write may claim, in retry order. The CLI also uses
+/// this sequence to keep the destinations of concurrent sinks separate.
+#[doc(hidden)]
+pub fn staging_paths(preferred: &std::path::Path) -> impl Iterator<Item = std::path::PathBuf> + '_ {
+    (0..=64).map(move |attempt| {
+        let mut name = preferred.as_os_str().to_owned();
+        if attempt != 0 {
+            name.push(format!(".{attempt}"));
+        }
+        name.into()
+    })
+}
+
+/// Open a new staging file without truncating an occupied name or following
+/// a symlink. Return the actual name so the caller only publishes or removes
+/// the file it created.
+#[doc(hidden)]
+pub fn create_staging_file(
+    preferred: &std::path::Path,
+) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
+    open_stage(
+        preferred,
+        std::fs::OpenOptions::new().read(true).write(true),
+    )
+}
+
+/// Internal outputs and unmapped names share the same temporary naming and
+/// permission rules. Apply the limit before any data can become visible.
+#[doc(hidden)]
+pub fn stage_output(
+    path: &std::path::Path,
+) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".tmp.{}", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        match path.symlink_metadata() {
+            Ok(old) if old.is_file() => {
+                options.mode(old.permissions().mode() & 0o666);
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+    }
+    open_stage(std::path::Path::new(&name), &mut options)
+}
+
+fn open_stage(
+    preferred: &std::path::Path,
+    options: &mut std::fs::OpenOptions,
+) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
+    options.create_new(true);
+    let mut names = staging_paths(preferred).peekable();
+    while let Some(candidate) = names.next() {
+        match options.open(&candidate) {
+            Ok(file) => return Ok((file, candidate)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && names.peek().is_some() => (),
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
+/// Rename the finished staging file `staged` over `path`.
+#[doc(hidden)]
+pub fn publish_staged(staged: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(not(unix))]
+    if let Ok(old) = path.symlink_metadata() {
+        if old.is_file() {
+            std::fs::set_permissions(staged, old.permissions())?;
+        }
+    }
+    std::fs::rename(staged, path)
+}
+
 /// Write `path` through a temporary name and rename it into place, so a run
 /// killed mid-write leaves no truncated file under the real name.
 pub fn write_via_rename(
@@ -79,13 +172,22 @@ pub fn write_via_rename(
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     use std::io::Write as _;
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-    write(&mut w)?;
-    w.flush()?;
-    drop(w);
-    std::fs::rename(&tmp, path)
+    // The temporary is created exclusively under a name of this process's
+    // own (`<path>.tmp.<pid>`, then `.<pid>.<n>`), so it never truncates a
+    // file it did not create (a user's `<path>.tmp`, a symlink) and a
+    // temporary stranded by a killed run does not block the next one.
+    let (file, tmp) = stage_output(path)?;
+    let result = (|| {
+        let mut w = std::io::BufWriter::new(file);
+        write(&mut w)?;
+        w.flush()?;
+        drop(w);
+        publish_staged(std::path::Path::new(&tmp), path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// The output-row indices for a reference table laid out as
@@ -105,7 +207,7 @@ pub fn quant_row_indices(
 ) -> impl Iterator<Item = usize> {
     let fdi = first_decoy_index.unwrap_or(total).min(total);
     let decoy_end = match first_decoy_index {
-        Some(_) if num_decoys > 0 => (fdi + num_decoys).min(total),
+        Some(_) if num_decoys > 0 => fdi.saturating_add(num_decoys).min(total),
         _ => total,
     };
     (0..fdi).chain(decoy_end..total)
@@ -245,5 +347,81 @@ impl<'a> IntoIterator for &'a RefSeqs {
 
     fn into_iter(self) -> Self::IntoIter {
         Box::new(self.iter())
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use std::{fs, io, io::Write};
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        write_via_rename(&path, |w| {
+            assert_eq!(w.get_ref().metadata()?.permissions().mode() & 0o077, 0);
+            w.write_all(b"new")
+        })
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // A link is replaced; its target's mode is neither copied nor changed.
+        let target = dir.path().join("target");
+        fs::write(&target, "t").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o400)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_via_rename(&link, |w| w.write_all(b"new")).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(fs::read(&target).unwrap(), b"t");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+    }
+
+    #[test]
+    fn removes_only_its_own_temporary_on_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("output");
+        fs::write(&path, "old").unwrap();
+        let names = |root: &std::path::Path| {
+            let mut v: Vec<_> = fs::read_dir(root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            v.sort();
+            v
+        };
+        let result = write_via_rename(&path, |w| {
+            w.write_all(b"partial")?;
+            Err(io::Error::other("injected failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(names(root.path()), ["output"]);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+
+        // Files it did not create are left alone and do not block the write:
+        // the classic `.tmp` sibling, and a temporary stranded under this
+        // process's own name (a recycled pid).
+        let other = root.path().join("output.tmp");
+        let stranded = root
+            .path()
+            .join(format!("output.tmp.{}", std::process::id()));
+        fs::write(&other, "other").unwrap();
+        fs::write(&stranded, "stranded").unwrap();
+        write_via_rename(&path, |w| w.write_all(b"new")).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+        assert_eq!(fs::read(&stranded).unwrap(), b"stranded");
+        assert_eq!(names(root.path()).len(), 3);
     }
 }

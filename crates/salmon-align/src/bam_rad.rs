@@ -57,7 +57,7 @@ use salmon_rad::{
 use crate::error_model::{AlignmentModel, CountingAlignmentModel};
 use crate::{
     coordinate_sorted_unusable, frag_format, load_ref_bytes, pair_records, record_to_frag,
-    AlignQuantOptions, FragRecord,
+    BamInput, FragRecord, InferenceOptions,
 };
 
 /// Flush a worker's chunk buffer once it reaches this many record bytes.
@@ -83,11 +83,12 @@ pub struct AlignRadSummary {
 /// Project a name-grouped transcriptome BAM into a fully-baked salmon RAD at
 /// `rad_path`. Reference ids/names/lengths come from the BAM `@SQ` header.
 pub fn write_alignment_rad(
-    opts: &AlignQuantOptions,
+    input: &BamInput,
+    opts: &InferenceOptions,
     rad_path: &Path,
     codec: ChunkCodec,
 ) -> Result<AlignRadSummary> {
-    let (header, mut records) = crate::open_alignment_input(&opts.bam)?;
+    let (header, mut records) = crate::open_alignment_input(&input.bam)?;
     if coordinate_sorted_unusable(&header) {
         bail!(
             "alignment input looks coordinate-sorted; salmon needs read-name-grouped \
@@ -136,13 +137,13 @@ pub fn write_alignment_rad(
     // (bias loads its own when the RAD is quantified), so without it `-t` is
     // not loaded at all.
     // borrowed when the caller supplies them: a copy would hold every base twice
-    let wants_error_model = opts.deterministic_error_model && !opts.no_error_model;
+    let wants_error_model = input.deterministic_error_model && !input.no_error_model;
     let loaded;
     let ref_bytes: Option<&salmon_core::RefSeqs> = if !wants_error_model {
         None
-    } else if let Some(rs) = &opts.ref_seqs {
+    } else if let Some(rs) = &input.ref_seqs {
         Some(rs)
-    } else if let Some(t) = &opts.transcripts {
+    } else if let Some(t) = &input.transcripts {
         loaded = salmon_core::RefSeqs::from_sequences(load_ref_bytes(t, &names, &lengths)?);
         Some(&loaded)
     } else {
@@ -152,7 +153,7 @@ pub fn write_alignment_rad(
     // by default: across every truth-bearing benchmark (uniform + realistic
     // Illumina errors, 50/76 bp) AS scoring is at least as accurate, and it runs a
     // single BAM pass instead of two. See the deterministic-error-model notes.
-    if opts.deterministic_error_model && opts.ref_seqs.is_none() && opts.transcripts.is_none() {
+    if input.deterministic_error_model && input.ref_seqs.is_none() && input.transcripts.is_none() {
         tracing::warn!(
             "--errorModel needs a transcriptome (-t / index sequences) to train against; \
              none provided, scoring by the BAM AS tag instead"
@@ -162,13 +163,13 @@ pub fn write_alignment_rad(
     // The one path that reads the records twice (train, then score), so the one
     // that cannot take a pipe.
     if use_error_model {
-        let meta = std::fs::metadata(&opts.bam)
-            .with_context(|| format!("opening alignment input {}", opts.bam.display()))?;
+        let meta = std::fs::metadata(&input.bam)
+            .with_context(|| format!("opening alignment input {}", input.bam.display()))?;
         anyhow::ensure!(
             meta.is_file(),
             "--errorModel reads the alignments twice, so it needs them in a regular file; \
              {} is not one (a pipe or process substitution?)",
-            opts.bam.display()
+            input.bam.display()
         );
     }
 
@@ -198,7 +199,7 @@ pub fn write_alignment_rad(
 
     let summary = if use_error_model {
         let ref_bytes = ref_bytes.unwrap();
-        let error_bins = opts.num_error_bins.max(1);
+        let error_bins = input.num_error_bins.max(1);
         // Pass A — train the counting error model + FLD + naive-eq (records not
         // written yet; scores aren't final). Per-worker counting models are
         // merged by integer add, so the total is partition-independent.
@@ -211,7 +212,7 @@ pub fn write_alignment_rad(
         }
         let fixed = counting.finalize(ERROR_MODEL_ALPHA);
         // Pass B — score each placement against the fixed model and write records.
-        let (_, again) = crate::open_alignment_input(&opts.bam)?;
+        let (_, again) = crate::open_alignment_input(&input.bam)?;
         let (sums, unmapped_reads) = stream_grouped(again, &header, nthreads, || {
             ScoreWriteWorker::new(&writer, ref_bytes, &fixed, discard_orphans)
         })?;
@@ -243,6 +244,9 @@ pub fn write_alignment_rad(
     // ---- end-of-pass bake (single quant pass) ----------------------------
     let (frag_dist, det_fmt) = fld.finish(opts.fld_mean, opts.fld_sd);
     writer.set_frag_length_dist(frag_dist.log_pmf());
+    if !is_paired {
+        writer.set_se_prior_explicit(opts.explicit_fld_args.mean || opts.explicit_fld_args.sd);
+    }
     // Two different questions, two different precedences (#1140). The baked
     // library-format tag answers "what did the pass observe?" — detected wins,
     // matching the reads-mode writer — so `quantify_rad` can compare it against

@@ -47,6 +47,46 @@ gzip streams; "uncompressed payload" describes the bytes *after* gunzip.
         └── bootstraps.gz           (C++-compatible)   gzip → f64[]
 ```
 
+## How the files are written
+
+Use one writer and a fresh directory for each run. Check the exit status
+before using the results. A run can publish some files and then fail. A
+rerun can also leave older files in the same directory.
+
+`salmon quant` writes each of its own files under a temporary name and
+renames it into place.
+
+On Unix, replacements for existing regular logs and auxiliary files use
+at most the old file’s read and write bits, starting with the temporary
+file. Salmon removes both abundance tables before a rerun. New tables and
+staged RAD, SAM and BAM files use the usual creation permissions. For
+private results, use a private directory and a restrictive umask.
+
+A link at the destination is replaced by a regular
+file without writing through that link. Redirect the directory with `-o` if
+you want results elsewhere. A failed mapping pass can leave a previous
+`unmapped_names.txt` in place.
+
+An interrupted run may leave files ending in `.tmp.<pid>`, `.partial-<pid>`
+or `.partial`, sometimes with a numeric suffix, or a directory named
+`intermediate_rad.staging-*`. Other files may already have similar names.
+Confirm ownership and wait for the writer to stop before cleaning up.
+
+`--writeMappings` and `--writeBam` write directly through a working symbolic
+link, FIFO or device. A failed run can leave such a stream incomplete.
+Dangling links are rejected. On Unix the CLI also rejects mapping links to
+regular files with multiple hard links.
+
+Keep inputs and requested outputs separate, including index files in reads
+mode. Keep named paths and their links out of `aux_info`, `logs` and
+`libParams`. Use distinct destinations when combining `--writeRad` with
+`--writeMappings` or `--writeBam`. Avoid staging names.
+Any symbolic link used for an output subdirectory must already resolve.
+Use readable inputs and avoid using an output filename as
+a directory link.
+A RAD kept at the top of the output directory by an earlier run can still
+be passed to `--rad`.
+
 ## C++-compatible files
 
 ### `quant.sf` — primary abundance table (TSV)
@@ -125,6 +165,8 @@ aggregates (no per-fragment cost) and are emitted for every mode — reads,
 | `num_em_iterations` | int | EM/VBEM iterations actually run; when components stop separately (see `em_components`), the most any component ran |
 | `em_converged` | bool | whether the relative-difference criterion was met before the iteration cap — over all transcripts at once under the `global` stopping rule, by every connected component under `projected` |
 | `em_components` | object | how the optimizer's connected components ended (below); omitted with `--emAccel` |
+| `replicate_seed` | int | the `--seed` the bootstrap replicates or Gibbs samples were drawn with (0, the default, is salmon's fixed seed); omitted when no replicates were drawn |
+| `posterior_sampler` | object | the engine that drew the Gibbs samples, its settings and (for NUTS) diagnostics (below); omitted when no Gibbs samples were drawn |
 | `detected_library_type` | string \| null | library format observed by the auto-detector (reads / `--rad`); `null` if not observed (e.g. `-a` transcriptomic BAM) |
 | `seq_bias_context_length` | int | sequence-bias model context length, in nucleotides; omitted when `--seqBias` was not requested |
 | `gc_bias_bins` | int | total GC-bias bins, i.e. `--numGCBins` × `--conditionalGCBins`; omitted when `--gcBias` was not requested |
@@ -161,6 +203,40 @@ near-identical transcripts still trading a little mass between its members;
 warning) means the criterion itself was never met there. `stopped_at_min_iter`
 marks a small run whose estimates were drifting too slowly for the per-iteration
 test to notice: they stopped where the minimum put them, not where they converge.
+
+##### `posterior_sampler` — Gibbs-sample engine
+
+Written with `--numGibbsSamples`. `samp_type` stays `"gibbs"` for both engines:
+the samples are draws from the same posterior, and that is what tximport and
+fishpond read.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `engine` | string | `gibbs` or `nuts` (`--posteriorSampler`) |
+| `num_samples` | int | samples drawn |
+| `thinning_factor` | int | Gibbs rounds or NUTS sweeps between recorded samples |
+| `chain_lengths` | int array | the samples of each chain, in the order they appear in `bootstraps.gz`. NUTS draws one chain. Gibbs draws 1, 2, 4 or 8 (from 50, 100 and 200 samples), each restarted from the point estimate, so mixing diagnostics must treat them as separate chains |
+| `prior_unit` | string | `transcript` or `nucleotide`: whether the base prior is per transcript or scaled by effective length (`--perNucleotidePrior`) |
+| `min_transcript_prior` | float | the smallest per-transcript prior the configuration gives (NUTS accepts a flat prior of at least 0.05 per transcript, or a varying prior of at least 0.5) |
+| `dropped_classes`, `dropped_fragments` | int | equivalence classes left out of the samples because no transcript of theirs had usable weight, and the fragments in them; written only when nonzero |
+| `nuts` | object | NUTS only: what the sampler did over the recorded sweeps (below) |
+
+The diagnostics to check are these. Counts exclude warmup.
+
+| Field | Meaning |
+| --- | --- |
+| `warmup_sweeps` | adaptation sweeps before the first recorded sweep |
+| `transitions` | NUTS transitions over the recorded sweeps |
+| `divergences` | transitions that diverged; more than 1% of `transitions` triggers a warning |
+| `max_tree_depth`, `max_tree_depth_hits` | the tree-depth cap, and how many transitions reached it |
+| `max_block_divergences`, `max_block_depth_hits` | the largest count of each in a single block, which totals can hide |
+
+No divergences and no depth hits do not establish convergence. Compare runs
+with different seeds as described in the
+[inferential replicates guide](../../guides/inferential-replicates/#posterior-sampler-engine).
+The other fields under `nuts` count the sampler's internal moves. They are
+meant for development, may change between releases, and are described in
+[the developer notes](https://github.com/COMBINE-lab/salmon/blob/develop/docs/posterior-sampler.md).
 
 ##### `diagnostics` — machine-readable run warnings
 
@@ -258,7 +334,8 @@ salmon's `GZipWriter::writeBootstrap<double>`.
   `num_valid_targets` values in `quant.sf` row order (decoys excluded, shorts
   included). Total length = `n_replicates × num_valid_targets × 8` bytes.
   `samp_type` in `meta_info.json` records whether the replicates are `bootstrap`
-  or `gibbs`. Available in both mapping-based and **alignment-based** (`-a`)
+  or `gibbs` (for either `--posteriorSampler` engine; `posterior_sampler.engine`
+  says which). Available in both mapping-based and **alignment-based** (`-a`)
   quantification.
 
 ### `cmd_info.json` / `lib_format_counts.json` (JSON)
@@ -414,6 +491,11 @@ Three salmon-relevant details on top of the base format:
   these to quantify in a single pass and to apply `-l A` concordance filtering
   without re-inference; a piscem RAD carries none of them and is handled with an
   extra derivation pass.
+  A single-end RAD's distribution is the writing run's prior, and the `u8` tag
+  `se_prior_explicit` records its origin: `1` when `--fldMean` or `--fldSD` was
+  supplied, `0` for salmon's default, and absent (or any other value) when
+  unknown, as in files written before 2.14.0. A paired-end RAD does not carry
+  the tag.
 - **Mapping-pass provenance.** A RAD holds only the fragments that *mapped*, so
   nothing in the records can say how many were *observed*. Without that, a
   requant reports a 100% mapping rate by construction. salmon therefore records

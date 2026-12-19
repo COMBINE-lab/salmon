@@ -46,7 +46,6 @@ pub struct BiasDump {
 /// groups (corrections not enabled) are skipped. Intended for debugging and
 /// C++↔Rust parity comparison, not as a stable machine format.
 pub fn dump_bias_models_to_file(path: &Path, d: &BiasDump) -> std::io::Result<()> {
-    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
     // Two small local writers, one per table shape, so the twelve call sites
     // below stay one line each.
     let flat = |f: &mut std::io::BufWriter<std::fs::File>, name: &str, v: &[f64]| {
@@ -72,28 +71,31 @@ pub fn dump_bias_models_to_file(path: &Path, d: &BiasDump) -> std::io::Result<()
         // The closure's error type is otherwise ambiguous to the compiler.
         Ok::<(), std::io::Error>(())
     };
-    flat(&mut f, "obs5_seq", &d.obs5_seq)?;
-    flat(&mut f, "obs3_seq", &d.obs3_seq)?;
-    flat(&mut f, "exp5_seq", &d.exp5_seq)?;
-    flat(&mut f, "exp3_seq", &d.exp3_seq)?;
-    flat(&mut f, "obs_gc", &d.obs_gc)?;
-    flat(&mut f, "exp_gc", &d.exp_gc)?;
-    per_lc(&mut f, "obs5_pos", &d.obs5_pos)?;
-    per_lc(&mut f, "obs3_pos", &d.obs3_pos)?;
-    per_lc(&mut f, "exp5_pos", &d.exp5_pos)?;
-    per_lc(&mut f, "exp3_pos", &d.exp3_pos)?;
-    f.flush()
+    salmon_core::write_via_rename(path, |f| {
+        flat(f, "obs5_seq", &d.obs5_seq)?;
+        flat(f, "obs3_seq", &d.obs3_seq)?;
+        flat(f, "exp5_seq", &d.exp5_seq)?;
+        flat(f, "exp3_seq", &d.exp3_seq)?;
+        flat(f, "obs_gc", &d.obs_gc)?;
+        flat(f, "exp_gc", &d.exp_gc)?;
+        per_lc(f, "obs5_pos", &d.obs5_pos)?;
+        per_lc(f, "obs3_pos", &d.obs3_pos)?;
+        per_lc(f, "exp5_pos", &d.exp5_pos)?;
+        per_lc(f, "exp3_pos", &d.exp3_pos)?;
+        Ok(())
+    })
 }
 
 /// gzip a raw byte buffer to `path` (level 6, matching salmon's aux dumps).
 pub fn gz_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let f = std::fs::File::create(path)?;
-    let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::new(6));
-    enc.write_all(bytes)?;
-    // `finish` writes the gzip trailer; dropping the encoder without it would
-    // leave a truncated file.
-    enc.finish()?;
-    Ok(())
+    salmon_core::write_via_rename(path, |f| {
+        let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::new(6));
+        enc.write_all(bytes)?;
+        // `finish` writes the gzip trailer; dropping the encoder without it
+        // would leave a truncated file.
+        enc.finish()?;
+        Ok(())
+    })
 }
 
 /// gzip `n` byte segments to `path` as one gzip stream that decompresses to
@@ -110,44 +112,45 @@ pub fn write_gz_segments(
     use rayon::prelude::*;
     // Compressed segments held at once; bounds memory, not the result.
     const BATCH: usize = 64;
-    let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
-    // gzip header: deflate, no flags, no mtime, unknown OS
-    w.write_all(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff])?;
-    let mut crc = Crc::new();
-    for start in (0..n).step_by(BATCH) {
-        let parts: Vec<std::io::Result<(Vec<u8>, Crc)>> = (start..(start + BATCH).min(n))
-            .into_par_iter()
-            .map(|i| {
-                let mut raw = Vec::new();
-                segment(i, &mut raw);
-                let mut c = Crc::new();
-                c.update(&raw);
-                let mut z = Compress::new(Compression::new(6), false);
-                let mut out = Vec::with_capacity(raw.len() / 2 + 64);
-                // The flush is complete once all input is in and output room is left.
-                loop {
-                    let done = z.total_in() as usize;
-                    z.compress_vec(&raw[done..], &mut out, FlushCompress::Sync)
-                        .map_err(std::io::Error::other)?;
-                    if z.total_in() as usize == raw.len() && out.len() < out.capacity() {
-                        break;
+    salmon_core::write_via_rename(path, |w| {
+        // gzip header: deflate, no flags, no mtime, unknown OS
+        w.write_all(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff])?;
+        let mut crc = Crc::new();
+        for start in (0..n).step_by(BATCH) {
+            let parts: Vec<std::io::Result<(Vec<u8>, Crc)>> = (start..(start + BATCH).min(n))
+                .into_par_iter()
+                .map(|i| {
+                    let mut raw = Vec::new();
+                    segment(i, &mut raw);
+                    let mut c = Crc::new();
+                    c.update(&raw);
+                    let mut z = Compress::new(Compression::new(6), false);
+                    let mut out = Vec::with_capacity(raw.len() / 2 + 64);
+                    // The flush is complete once all input is in and output room is left.
+                    loop {
+                        let done = z.total_in() as usize;
+                        z.compress_vec(&raw[done..], &mut out, FlushCompress::Sync)
+                            .map_err(std::io::Error::other)?;
+                        if z.total_in() as usize == raw.len() && out.len() < out.capacity() {
+                            break;
+                        }
+                        out.reserve(out.capacity().max(4096));
                     }
-                    out.reserve(out.capacity().max(4096));
-                }
-                Ok((out, c))
-            })
-            .collect();
-        for part in parts {
-            let (bytes, c) = part?;
-            w.write_all(&bytes)?;
-            crc.combine(&c);
+                    Ok((out, c))
+                })
+                .collect();
+            for part in parts {
+                let (bytes, c) = part?;
+                w.write_all(&bytes)?;
+                crc.combine(&c);
+            }
         }
-    }
-    // An empty final fixed-Huffman block, then the trailer (CRC-32, length mod 2^32).
-    w.write_all(&[0x03, 0x00])?;
-    w.write_all(&crc.sum().to_le_bytes())?;
-    w.write_all(&crc.amount().to_le_bytes())?;
-    w.flush()
+        // An empty final fixed-Huffman block, then the trailer (CRC-32, length mod 2^32).
+        w.write_all(&[0x03, 0x00])?;
+        w.write_all(&crc.sum().to_le_bytes())?;
+        w.write_all(&crc.amount().to_le_bytes())?;
+        Ok(())
+    })
 }
 
 /// gzip of a raw little-endian `f64` array.
@@ -224,7 +227,7 @@ pub fn write_flen_dist(path: &Path, pmf: &[f64]) -> std::io::Result<()> {
         s.push_str(&format!("{p:e}"));
     }
     s.push('\n');
-    std::fs::write(path, s)
+    salmon_core::write_via_rename(path, |w| w.write_all(s.as_bytes()))
 }
 
 /// Write the `aux_info` bias dumps into `aux_dir`: documented stubs for salmon's

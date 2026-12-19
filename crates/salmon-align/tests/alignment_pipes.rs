@@ -5,10 +5,9 @@
 #![cfg(unix)]
 
 use noodles_sam::alignment::io::Write as _;
-use salmon_align::{
-    project_genome_bam_to_rad, quantify_rad, write_alignment_rad, AlignQuantOptions,
-    GenomeProjectOptions,
-};
+mod common;
+use common::Opts;
+use salmon_align::{project_genome_bam_to_rad, GenomeProjectOptions};
 use salmon_rad::ChunkCodec;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -117,11 +116,11 @@ fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         .expect("salmon hung on an alignment pipe")
 }
 
-fn opts(input: &Path, out: &Path, lib: &str) -> AlignQuantOptions {
+fn opts(input: &Path, out: &Path, lib: &str) -> Opts {
     std::fs::create_dir_all(out).unwrap();
-    let mut o = AlignQuantOptions::new(input.to_path_buf(), out.to_path_buf());
-    o.lib_type = lib.to_string();
-    o.no_error_model = true;
+    let mut o = Opts::bam(input, out);
+    o.inf.lib_type = lib.to_string();
+    o.input.no_error_model = true;
     o
 }
 
@@ -132,8 +131,8 @@ fn deterministic(input: &Path, out: &Path, lib: &str) -> (Vec<u8>, Vec<u8>) {
     bounded(move || {
         let o = opts(&input, &out, &lib);
         let rad = out.join("aln.rad");
-        write_alignment_rad(&o, &rad, ChunkCodec::None).unwrap();
-        quantify_rad(&o, &rad).unwrap();
+        o.write_rad(&rad).unwrap();
+        o.quantify(&rad).unwrap();
         (
             std::fs::read(&rad).unwrap(),
             std::fs::read(out.join("quant.sf")).unwrap(),
@@ -154,21 +153,14 @@ fn projected(input: &Path, gtf: &Path, out: &Path, lib: &str) -> (Vec<u8>, Vec<u
             bam: input.clone(),
             annotation: gtf,
             genome_fasta: None,
-            lib_type: lib.clone(),
             junc_miss_discount: None,
-            bias: false,
-            needs_ref_seqs: false,
-            fld_mean: 250.0,
-            fld_sd: 25.0,
-            fld_max: 1000,
-            bias_seed_em_iters: 0,
-            em: Default::default(),
             rad_codec: ChunkCodec::None,
         };
         let rad = out.join("g.rad");
         std::fs::create_dir_all(&out).unwrap();
-        project_genome_bam_to_rad(&gp, &rad).unwrap();
-        quantify_rad(&opts(&input, &out, &lib), &rad).unwrap();
+        let o = opts(&input, &out, &lib);
+        project_genome_bam_to_rad(&gp, &o.inf, &rad).unwrap();
+        o.quantify(&rad).unwrap();
         (
             std::fs::read(&rad).unwrap(),
             std::fs::read(out.join("quant.sf")).unwrap(),
@@ -255,10 +247,10 @@ fn the_two_pass_error_model_refuses_a_fifo() {
     let out = d.join("q");
     let err = bounded(move || {
         let mut o = opts(&fifo, &out, "IU");
-        o.no_error_model = false;
-        o.deterministic_error_model = true;
-        o.transcripts = Some(fa);
-        write_alignment_rad(&o, &out.join("aln.rad"), ChunkCodec::None)
+        o.input.no_error_model = false;
+        o.input.deterministic_error_model = true;
+        o.set_transcripts(fa);
+        o.write_rad(&out.join("aln.rad"))
             .map(|_| ())
             .map_err(|e| format!("{e:#}"))
     })
@@ -273,7 +265,8 @@ fn missing_or_empty_alignment_input_is_reported() {
     let d = dir.path();
     let out = d.join("q");
     let run = |p: &Path| {
-        write_alignment_rad(&opts(p, &out, "IU"), &out.join("a.rad"), ChunkCodec::None)
+        opts(p, &out, "IU")
+            .write_rad(&out.join("a.rad"))
             .map(|_| ())
             .map_err(|e| format!("{e:#}"))
             .expect_err("must fail")

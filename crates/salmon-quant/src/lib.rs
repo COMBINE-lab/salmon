@@ -13,7 +13,7 @@
 //! crate also had a one-pass "online" path that quantified during mapping; it
 //! was deprecated in 2.6.0 and removed in 2.12.0.)
 //!
-//! Selective alignment is the default; set [`QuantOptions::sketch`] for the
+//! Selective alignment is the default; set [`MapOptions::sketch`] for the
 //! alignment-free pseudoalignment path.
 //!
 //! # The shape of a run
@@ -28,8 +28,11 @@
 //!    was requested, run a short EM over naive equivalence classes for rough
 //!    abundances that seed the requant's bias model.
 //! 4. **Bake** the FLD, library format, counters and seed abundances into the
-//!    RAD header, and write the mapping-pass metadata (what `--skipQuant`
-//!    ships).
+//!    RAD header, and return the pass's counters ([`MapResult`]).
+//!
+//! The pass writes no metadata. A run that quantifies the RAD reports itself
+//! once, when that is done; a run that stops here (`--skipQuant`) calls
+//! [`write_mapping_outputs`] with the returned [`MapResult`].
 
 mod bam;
 pub mod decode;
@@ -46,26 +49,34 @@ use anyhow::{Context, Result};
 use piscem_rs::io::fastx::{Collection, CollectionType};
 use piscem_rs::mapping::hit_searcher::SkippingStrategy;
 
+pub use salmon_align::{InferenceOptions, ReadsInvocation};
 use salmon_core::{LibraryFormat, PhaseTimer, ReadType};
 use salmon_index::{RefseqLoad, SalmonIndex};
-pub use salmon_infer::{BootstrapMode, EmAccel, EmOptions, EmStop};
+pub use salmon_infer::{
+    BootstrapMode, EmAccel, EmOptions, EmStop, GibbsOptions, PosteriorSampler, SamplerPriorError,
+    POSTERIOR_PRIOR_LIMIT,
+};
 use salmon_map::MapConfig;
 use salmon_model::{FragmentLengthDistribution, LibraryTypeDetector};
 pub use salmon_rad::ChunkCodec;
 
 use processor::{QuantProcessor, Shared, UnmappedWriter};
 
-pub use output::write_outputs;
+pub use output::write_mapping_outputs;
 
 pub use salmon_core::ProgressCounters;
 
-/// Options for a reads-mode quantification run.
+/// Options for the reads-mode mapping pass: what to map, against which index,
+/// with which mapper settings, and what the pass writes besides the RAD.
 ///
-/// The library-level equivalent of salmon's command line: every field here
-/// corresponds to a flag, and `salmon-cli` does little more than parse arguments
-/// into this struct. Defaults come from [`QuantOptions::new`] and match salmon's.
+/// Only what is specific to reads as an input lives here. Everything about how
+/// the mapped fragments are then weighted and quantified — library type, EM,
+/// bias, fragment-length prior, output precision — is the run's
+/// [`InferenceOptions`], shared with every other input mode and passed to
+/// [`map_to_rad`] alongside this struct. Defaults come from [`MapOptions::new`]
+/// and match salmon's.
 #[derive(Debug, Clone)]
-pub struct QuantOptions {
+pub struct MapOptions {
     /// directory of a salmon index (produced by `salmon-index`)
     pub index_dir: PathBuf,
     /// paired-end mate-1 files (parallel to `mates2`)
@@ -76,8 +87,6 @@ pub struct QuantOptions {
     pub unmated: Vec<PathBuf>,
     /// output directory
     pub output_dir: PathBuf,
-    /// library type string (e.g. `"IU"`, `"ISR"`, `"A"` for auto)
-    pub lib_type: String,
     /// worker threads (`0` = all cores)
     pub num_threads: usize,
     /// Which gzip decoder to use. `Auto` lets the engagement policy decide
@@ -91,20 +100,12 @@ pub struct QuantOptions {
     /// matching k-mers at all (`--sketchStrictOrphans`); default false uses the
     /// relaxed empty-accepted-target rule
     pub sketch_strict_orphan: bool,
-    /// selective-alignment mapping configuration
+    /// selective-alignment mapping configuration. Its `score.score_exp` and
+    /// `score.hard_filter` are overridden by [`InferenceOptions::score_exp`]
+    /// and [`InferenceOptions::hard_filter`]: the quantification pass applies
+    /// the same two knobs to the scores this pass writes, so there is one
+    /// setting for both.
     pub map_config: MapConfig,
-    /// EM/VBEM inference options
-    pub em: EmOptions,
-    /// range-factorization bins for equivalence classes (0 = disabled, salmon default 4)
-    pub range_factorization_bins: u32,
-    /// prior weight for strand-incompatible mappings; `0` drops them (salmon default)
-    pub incompat_prior: f64,
-    /// write `aux_info/eq_classes.txt.gz` (salmon format: transcript list + index
-    /// classes). `dump_eq_weights` additionally writes per-transcript weights.
-    /// The classes are built by the quantification pass, so these are for the
-    /// two-phase driver to forward there; [`map_to_rad`] ignores them.
-    pub dump_eq: bool,
-    pub dump_eq_weights: bool,
     /// write `aux_info/unmapped_names.txt` (names of unmapped fragments + status)
     pub write_unmapped_names: bool,
     /// write per-mapping SAM records to this path (`--writeMappings`); spoofed
@@ -118,96 +119,20 @@ pub struct QuantOptions {
     /// compression just keeps up with record production; set it only to
     /// benchmark or to compensate for unusually slow/fast storage.
     pub bam_compress_threads: Option<std::num::NonZeroUsize>,
-    /// an explicit location for the run's RAD (`--writeRad`), which the
-    /// two-phase driver then keeps. [`map_to_rad`] ignores it and writes to the
-    /// path it is given; sketch or selective-alignment profile is chosen from
-    /// `sketch`.
-    pub write_rad: Option<PathBuf>,
-    /// enable sequence-specific bias correction (`--seqBias`)
-    pub seq_bias: bool,
-    /// enable fragment-GC bias correction (`--gcBias`)
-    pub gc_bias: bool,
-    /// enable positional bias correction (`--posBias`)
-    pub pos_bias: bool,
-    /// EM iterations for the preliminary abundance estimate that weights bias
-    /// collection (`--biasSeedEMIters`, hidden); default 11. Rough on purpose —
-    /// fully-converged uncorrected estimates over-fit the bias models.
-    pub bias_seed_em_iters: u32,
-    /// dump observed+expected seq/GC/positional bias models to `bias_models.txt`
-    /// in the output dir (`--dumpBiasModels`, hidden; debugging/parity).
-    pub dump_bias_models: bool,
-    /// chunk compression codec for `--writeRad` output (and the `--deterministic`
-    /// intermediate RAD). [`ChunkCodec::None`] writes uncompressed (the default
-    /// for library/test callers; the CLI defaults this to lz4).
+    /// chunk compression codec for the RAD this pass writes.
+    /// [`ChunkCodec::None`] writes uncompressed (the default for library/test
+    /// callers; the CLI defaults this to lz4).
     pub rad_codec: ChunkCodec,
-    /// number of bootstrap replicates (`--numBootstraps`); 0 = off
-    pub num_bootstraps: u32,
-    /// number of Gibbs posterior samples (`--numGibbsSamples`); 0 = off
-    pub num_gibbs_samples: u32,
-    /// Gibbs thinning factor (`--thinningFactor`, salmon default 16)
-    pub thinning_factor: u32,
-    /// disable length correction: every transcript gets the same constant
-    /// effective length, [`salmon_model::NO_LENGTH_CORRECTION_EFF_LEN`]
-    /// (`--noLengthCorrection`)
-    pub no_length_correction: bool,
-    /// divide by the raw reference length instead of the fragment-length-derived
-    /// effective length (`--noEffectiveLengthCorrection`); `no_length_correction`
-    /// wins if both are set
-    pub no_effective_length_correction: bool,
-    /// model the fragment-length probability of orphan / single-end mappings via
-    /// the bounded-CMF "ambiguous" weight (salmon default `true`); `false` =
-    /// `--noSingleFragProb`.
-    pub model_single_frag_prob: bool,
-    /// disable the fragment-length distribution in the per-fragment assignment
-    /// probability (`--noFragLengthDist`); default `false`.
-    pub no_frag_length_dist: bool,
-    /// fragment-length distribution prior mean, SD, and max tracked length
-    /// (`--fldMean` / `--fldSD` / `--fldMax`)
-    pub fld_mean: f64,
-    pub fld_sd: f64,
-    pub fld_max: usize,
-    /// whether the user supplied `--fldMean`/`--fldSD` (rather than taking the
-    /// defaults); forwarded to the deterministic requant, which widens a merely
-    /// default single-end prior for the single-end length term.
-    pub fld_prior_user_supplied: bool,
-    /// significant digits for the EffectiveLength and NumReads columns of
-    /// `quant.sf` (`--sigDigits`, salmon default 3)
-    pub sig_digits: u32,
     /// discard a fragment that maps to more than this many places (salmon's
     /// `--maxReadOcc`, default 250)
     pub max_read_occ: usize,
-    /// fragment-length sampling stride for the GC bias convolution (salmon's
-    /// `--biasSpeedSamp`, default 5)
-    pub bias_speed_samp: usize,
-    /// disable the lower barrier on how short bias correction may make an
-    /// effective length (salmon's `--noBiasLengthThreshold`)
-    pub no_bias_length_threshold: bool,
-    /// number of fragment-GC bins in the GC bias model (salmon's `--numGCBins`,
-    /// default 25)
-    pub gc_bins: usize,
-    /// number of conditioning (context) bins in the GC bias model (salmon's
-    /// `--conditionalGCBins`, default 3)
-    pub cond_gc_bins: usize,
-    /// stop after the mapping pass, keeping the RAD as the run's output
-    /// (salmon's `--skipQuant`). For the two-phase driver; [`map_to_rad`]
-    /// never estimates abundances, so it ignores this.
-    pub skip_quant: bool,
     /// Optional shared progress counters. When `Some`, [`map_to_rad`] reports
     /// processed/mapped fragment counts here as it runs so the caller can drive
     /// a live progress display. `None` (the default) disables sharing.
     pub progress: Option<std::sync::Arc<ProgressCounters>>,
 }
 
-impl QuantOptions {
-    /// The effective-length mode `--noLengthCorrection` and
-    /// `--noEffectiveLengthCorrection` select.
-    pub fn length_correction(&self) -> salmon_model::LengthCorrection {
-        salmon_model::LengthCorrection::from_flags(
-            self.no_length_correction,
-            self.no_effective_length_correction,
-        )
-    }
-
+impl MapOptions {
     /// Options with salmon-like defaults for the given index and output dir.
     pub fn new(index_dir: PathBuf, output_dir: PathBuf) -> Self {
         Self {
@@ -216,47 +141,18 @@ impl QuantOptions {
             mates2: Vec::new(),
             unmated: Vec::new(),
             output_dir,
-            lib_type: "A".to_string(),
             num_threads: 0,
             decoder: piscem_rs::io::calibrate::DecoderPreference::Auto,
             thread_policy: None,
             sketch: false,
             sketch_strict_orphan: false,
             map_config: MapConfig::default(),
-            em: EmOptions::default(),
-            range_factorization_bins: 4,
-            incompat_prior: 0.0,
-            dump_eq: false,
-            dump_eq_weights: false,
             write_unmapped_names: false,
             write_mappings: None,
             write_bam: None,
             bam_compress_threads: None,
-            write_rad: None,
-            seq_bias: false,
-            gc_bias: false,
-            pos_bias: false,
-            bias_seed_em_iters: 11,
-            dump_bias_models: false,
             rad_codec: ChunkCodec::None,
-            num_bootstraps: 0,
-            num_gibbs_samples: 0,
-            thinning_factor: 16,
-            no_length_correction: false,
-            no_effective_length_correction: false,
-            model_single_frag_prob: true,
-            no_frag_length_dist: false,
-            fld_mean: 250.0,
-            fld_sd: 25.0,
-            fld_max: 1000,
-            fld_prior_user_supplied: false,
-            sig_digits: 3,
             max_read_occ: 250,
-            bias_speed_samp: 5,
-            no_bias_length_threshold: false,
-            gc_bins: salmon_model::gcbias::DEFAULT_GC_BINS,
-            cond_gc_bins: salmon_model::gcbias::DEFAULT_COND_BINS,
-            skip_quant: false,
             progress: None,
         }
     }
@@ -264,14 +160,29 @@ impl QuantOptions {
     fn is_paired(&self) -> bool {
         !self.mates1.is_empty()
     }
+
+    /// The invocation record for this run's metadata: what the quantification
+    /// pass needs to describe a reads run as the user made it (see
+    /// [`salmon_align::RunInput::Reads`]).
+    pub fn invocation(&self) -> ReadsInvocation {
+        ReadsInvocation {
+            index: self.index_dir.clone(),
+            mates1: self.mates1.clone(),
+            mates2: self.mates2.clone(),
+            unmated: self.unmated.clone(),
+            threads: self.num_threads,
+            sketch: self.sketch,
+        }
+    }
 }
 
 pub use salmon_core::{Diagnostic, MissingMetaField};
 
-/// Mapping-pass results (also written to disk by [`write_outputs`]): the
-/// counters and provenance that end up in `meta_info.json` and
-/// `lib_format_counts.json`. There are no abundances here — those come from
-/// quantifying the RAD the pass wrote.
+/// Mapping-pass results: the counters and provenance the pass observed. There
+/// are no abundances here — those come from quantifying the RAD the pass
+/// wrote, and that quantification reports the run. [`write_mapping_outputs`]
+/// puts these on disk as the run's `meta_info.json` and
+/// `lib_format_counts.json` when the run stops after mapping instead.
 ///
 /// Per-reference vectors are indexed by reference id and cover *all*
 /// references including decoys.
@@ -373,17 +284,23 @@ pub struct MapResult {
 
 /// Map the reads to a RAD file at `rad_path`, baking the fragment-length
 /// distribution, library format, mapping counters and (with bias correction
-/// requested) rough seed abundances into its header, and write the
-/// mapping-pass metadata into `opts.output_dir`.
+/// requested) rough seed abundances into its header.
+///
+/// Nothing but the RAD (and any `--writeMappings`/`--writeBam`/
+/// `--writeUnmappedNames` output) is written: the returned [`MapResult`] is
+/// the pass's account of itself, for [`write_mapping_outputs`] when the run
+/// stops here.
 ///
 /// This estimates **no abundances**: quantify the RAD with
-/// `salmon_align::quantify_rad` for those. [`QuantOptions::write_rad`],
-/// [`QuantOptions::skip_quant`] and the eq-class dump flags describe the whole
-/// run and are for the caller's two-phase driver; this pass ignores them.
+/// [`salmon_align::quantify_rad`] for those, passing the same `inf`. Of the
+/// shared [`InferenceOptions`] this pass reads only what shapes the RAD it
+/// bakes — the library type, `incompat_prior`, the score policy, the
+/// fragment-length prior, and (for the rough bias seed) the bias flags, length
+/// correction and EM options. The rest describe the quantification pass.
 ///
 /// See the module documentation for the phases; the `PhaseTimer` marks below
 /// delimit them in the log.
-pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
+pub fn map_to_rad(opts: &MapOptions, inf: &InferenceOptions, rad_path: &Path) -> Result<MapResult> {
     anyhow::ensure!(
         opts.write_mappings.is_none() || opts.write_bam.is_none(),
         "--writeMappings and --writeBam are mutually exclusive"
@@ -411,7 +328,7 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
     // replaces it at end of pass with the order-independent `DiscreteFld`
     // estimate; a single-end run observes no lengths and bakes the prior.
     let mut fld =
-        FragmentLengthDistribution::new(1.0, opts.fld_max, opts.fld_mean, opts.fld_sd, 4, 0.5, 1);
+        FragmentLengthDistribution::new(1.0, inf.fld_max, inf.fld_mean, inf.fld_sd, 4, 0.5, 1);
     // `processed`/`mapped` live in a (possibly caller-shared) `ProgressCounters`
     // so a CLI progress bar can poll them live; the rest are local.
     let progress = opts.progress.clone().unwrap_or_default();
@@ -477,7 +394,7 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
             salmon_rad::RadProfile::SelectiveAlignment
         };
         // Reserve an FLD slot matching the cached log-PMF length (max_val+1).
-        let fld_len = opts.fld_max + 1;
+        let fld_len = inf.fld_max + 1;
         Some(
             salmon_rad::RadOutputWriter::create(
                 path,
@@ -524,7 +441,7 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
         )
     };
     // Auto-detect the library type when requested (`-l A`).
-    let auto_detect = LibraryFormat::is_auto(&opts.lib_type);
+    let auto_detect = LibraryFormat::is_auto(&inf.lib_type);
     let read_type = if opts.is_paired() {
         ReadType::PairedEnd
     } else {
@@ -551,13 +468,13 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
     // end of pass.
     let discrete_fld = opts
         .is_paired()
-        .then(|| salmon_model::DiscreteFld::new(opts.fld_max));
+        .then(|| salmon_model::DiscreteFld::new(inf.fld_max));
     // `--deterministic` + bias: also build naive eq-classes during mapping so a
     // rough end-of-mapping EM can bake `initial_abundances` to seed the requant's
     // bias model — letting the requant be a single fused RAD read.
     let want_rough_abund = discrete_fld.is_some()
-        && opts.length_correction().is_effective()
-        && (opts.seq_bias || opts.gc_bias || opts.pos_bias);
+        && inf.length_correction().is_effective()
+        && (inf.seq_bias || inf.gc_bias || inf.pos_bias);
     // Orientation-tagged naive eq-classes for the rough seed EM (filtered by the
     // resolved library type at end of mapping; see `processor::record_discrete`).
     let naive_eq = want_rough_abund.then(salmon_eqclass::NaiveEqBuilder::new);
@@ -568,11 +485,19 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
         None
     } else {
         Some(
-            LibraryFormat::parse(&opts.lib_type)
-                .with_context(|| format!("invalid library type '{}'", opts.lib_type))?,
+            LibraryFormat::parse(&inf.lib_type)
+                .with_context(|| format!("invalid library type '{}'", inf.lib_type))?,
         )
     };
-    let ignore_incompat = opts.incompat_prior <= 0.0;
+    let ignore_incompat = inf.incompat_prior <= 0.0;
+    // The score-to-weight policy belongs to the run, not to this pass: the
+    // quantifier applies the same two knobs to the scores written here.
+    let map_config = {
+        let mut cfg = opts.map_config.clone();
+        cfg.score.score_exp = inf.score_exp;
+        cfg.score.hard_filter = inf.hard_filter;
+        cfg
+    };
 
     // ---- parallel mapping pass (borrows the accumulators) -------------------
     {
@@ -603,13 +528,13 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
             busy: &plan.busy,
             salmon: &salmon,
             detector: detector.as_ref(),
-            map_cfg: &opts.map_config,
+            map_cfg: &map_config,
             sketch: opts.sketch,
             sketch_strict_orphan: opts.sketch_strict_orphan,
             max_read_occ: opts.max_read_occ,
             skip: SkippingStrategy::Permissive,
             expected_format,
-            incompat_prior: opts.incompat_prior,
+            incompat_prior: inf.incompat_prior,
             ignore_incompat,
             num_processed,
             num_mapped,
@@ -754,7 +679,7 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
     // the order-independent accumulator, and take the library format it inferred
     // (overriding the prefix detector, kept only for the mismatch diagnostic).
     let det_fmt = if let Some(acc) = &discrete_fld {
-        let (df, fmt) = acc.finish(opts.fld_mean, opts.fld_sd);
+        let (df, fmt) = acc.finish(inf.fld_mean, inf.fld_sd);
         fld = df;
         fmt
     } else if whole_input_detector {
@@ -811,13 +736,13 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
             Some(f) => f.canonical().to_string(),
             None => match &detector {
                 Some(det) => det.final_format().canonical().to_string(),
-                None => opts.lib_type.clone(),
+                None => inf.lib_type.clone(),
             },
         }
     } else {
-        LibraryFormat::parse(&opts.lib_type)
+        LibraryFormat::parse(&inf.lib_type)
             .map(|f| f.canonical().to_string())
-            .unwrap_or_else(|_| opts.lib_type.clone())
+            .unwrap_or_else(|_| inf.lib_type.clone())
     };
 
     // ---- effective lengths from the (now frozen) FLD ------------------------
@@ -833,7 +758,7 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
     // reference length for any transcript shorter than the FLD mean.
     fld.cache();
     let cond_means = fld.conditional_means();
-    let length_correction = opts.length_correction();
+    let length_correction = inf.length_correction();
     let eff_lengths: Vec<f64> = (0..num_refs)
         .map(|tid| length_correction.effective_length(&cond_means, salmon.ref_len(tid) as usize))
         .collect();
@@ -852,9 +777,9 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
         let resolved = expected_format.or(det_fmt);
         let mut naive_collapsed = naive_eq.as_ref().unwrap().finish(resolved);
         naive_collapsed.update_eff_lengths(&eff_lengths);
-        let mut ro = opts.em.clone();
-        ro.min_iter = opts.bias_seed_em_iters;
-        ro.max_iter = opts.bias_seed_em_iters;
+        let mut ro = inf.em.clone();
+        ro.min_iter = inf.bias_seed_em_iters;
+        ro.max_iter = inf.bias_seed_em_iters;
         ro.min_alpha = 0.0;
         let em = salmon_infer::optimize(
             &naive_collapsed,
@@ -876,6 +801,9 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
         // The FLD is the order-independent `DiscreteFld`-built one (paired) or
         // the prior (single-end).
         rw.set_frag_length_dist(fld.log_pmf());
+        if !opts.is_paired() {
+            rw.set_se_prior_explicit(inf.explicit_fld_args.mean || inf.explicit_fld_args.sd);
+        }
         // The rough seed EM's abundances seed the requant's bias model.
         if want_rough_abund {
             rw.set_initial_abundances(&counts);
@@ -989,9 +917,6 @@ pub fn map_to_rad(opts: &QuantOptions, rad_path: &Path) -> Result<MapResult> {
         diagnostics,
     };
 
-    tracing::info!("writing results to {}", opts.output_dir.display());
-    write_outputs(opts, &result)?;
-    timer.mark("output");
     Ok(result)
 }
 
