@@ -1,12 +1,13 @@
 # salmon 2.14.0
 
-> Draft for the combined 2.14.0 release. Use a fresh output directory for each run.
+A sampling, robustness and library release. Default results are unchanged apart from the cases listed under [Changes visible in existing workflows](#changes-visible-in-existing-workflows).
 
 - **Posterior sampling** gains an opt-in NUTS engine. Gibbs remains the default.
 - **Reruns** use separate staging for automatic RAD files and exclusive temporary files for tables and JSON.
 - **Failed runs** can leave partial results. Check the process exit status before consuming any files.
 - **`-a` with single-end alignments now honours `--fldMean`/`--fldSD`**, as reads mode does, and a saved RAD replays to the same result.
 - **`-a --errorModel` without `-t` is an error.** It used to warn and quantify without the error model.
+- **`--softclip` charges for each clip** (`--softclipPenalty`, default 10), so reads no longer gain near-tied extra transcripts where isoforms differ near a read end.
 - **Fixes** to mapping-only metadata, the sketch-mode summary log, and the RAD fragment-length encoding.
 - **Library crates** share inference options and an output writer across input modes. See the breaking changes below.
 
@@ -15,6 +16,7 @@
 - **`--rad` on a single-end RAD written by 2.14.0, with `--fldMean`/`--fldSD` but without `--fldPolicy prior`:** the flags no longer change the result; the RAD's own record of its prior decides.
 - **`--skipQuant` (reads):** `meta_info.json` has the same keys and values in a different order.
 - **`--sketch`:** `logs/salmon_quant.log` says `pseudo` where it said `mapping`.
+- **`--softclip`:** mappings and `quant.sf` change; see [Soft-clipping charges for each clip](#soft-clipping-charges-for-each-clip). `--softclipPenalty 0` reproduces 2.13.0. The default and `--softclipOverhangs` are unchanged.
 
 No index rebuild is needed. See the replay caveat below before mixing versions.
 
@@ -37,6 +39,14 @@ Whether a single-end run's prior was supplied or default is now recorded in the 
 `--fldPolicy prior` still replaces the baked distribution with the command line's. A RAD without the tag (written before 2.14.0) is handled as before.
 
 The previous reader tested here opens the new file and ignores this tag. Replaying a supplied prior with that reader can silently change abundances if you omit the flags.
+
+### Soft-clipping charges for each clip
+
+`--softclip` scored each read flank as the better of aligning it and clipping it, and clipping cost nothing. Where isoforms differ near a read end, a read could clip the differing bases and match every isoform equally. On simulated clean reads 3.3% of reads gained near-tied extra transcripts this way, and more pre-mRNA reads mapped.
+
+A clip where the transcript continues now costs `--softclipPenalty` (default `10`, five matches). Bases past a transcript end are still clipped for free, so `--softclipOverhangs` is unchanged. At 10, multimapping on clean reads returns to the level without clipping, and most of the gain on reads with junk tails is kept. `--softclipPenalty 0` gives output byte-identical to 2.13.0. Both soft-clip flags stay off by default; the [mapping guide](https://combine-lab.github.io/salmon/guides/mapping-modes/#soft-clipping-off-by-default) explains why.
+
+`--softclip`, `--softclipOverhangs` and `--softclipPenalty` did nothing under `--fullLengthAlignment`, silently; they now warn. `--softclipPenalty` also warns without `--softclip`, and under `--sketch`, `-a` and `--rad`.
 
 ## Behaviour changes
 
@@ -90,6 +100,14 @@ The error model is trained on the reference sequences. `salmon quant -a aln.bam 
 
 A paired placement with a fragment length of 65,535 or more was stored as 65,535, which is also the marker for "no fragment length". It is now stored as 65,534. Only newly written RADs change.
 
+## Dependencies
+
+- noodles-bgzf 0.54 for salmon's own BAM reading and writing (#1407). noodles-bam still uses 0.52, so both versions are built.
+- ahash 0.8.17 and rand 0.10.5 (#1403).
+- Website: Astro 7.5 and Starlight 0.43.3 (#1404).
+
+With these updates, `quant.sf`, posterior and bootstrap replicates, SAM/BAM records and indexes are unchanged.
+
 ## Library crates
 
 The `salmon-*` crates are versioned with salmon, so these changes ship in 2.14.0 of each crate.
@@ -127,3 +145,14 @@ let _res = salmon_align::quantify_rad(&inf, &run, &rad)?;
 ```
 
 For a mapping-only run, stop after `map_to_rad` and call `salmon_quant::write_mapping_outputs(&map, &inf, &_mapped)?`. See `tailor_to_input` in `salmon-cli` for the mode-specific settings.
+
+## Checked
+
+- **Against 2.13.0:** 205 runs on simulated data (the easy, hard, stranded and complex sets, three biased sets, and GENCODE simulations of 25M fragments) and experimental data (GEUVADIS, muscle, SRR21186103, SEQC A and B, and chr22 decoy and genome-projection fixtures). None of these runs used the options listed under [Changes visible in existing workflows](#changes-visible-in-existing-workflows).
+  - `quant.sf` is byte-identical in all 62 cells run with both versions, and so are the Gibbs and bootstrap replicates and the indexes.
+  - Wall time and peak memory are within 1% on dedicated cores (`-p 16`, median of 3), except `-a` with bias correction: 6.23 → 6.44 s.
+- **Dependency updates:** before and after #1403 and #1407, `quant.sf` and the replicates (Gibbs, bootstrap, NUTS, `--seed`) are byte-identical on 15 cells, including GEUVADIS, `-a`, single-end `-a` and genome projection. The SAM and BAM records and the indexes are also identical.
+- **Version:** a 2.14.0 build reports its version in the CLI, `cmd_info.json`, `meta_info.json`, the log, the SAM/BAM `@PG` header and the index `info.json`. Nothing else in its output differs.
+- **CI:** Linux x86-64 and ARM, and macOS ARM and Intel (#1408).
+- **Tests and lints:** `cargo test --release --workspace`: 581 passed, 3 ignored. Clippy (`-D warnings`), fmt and `cargo doc` are clean. The website builds.
+- **Publish dry run:** `./scripts/bump_and_publish.sh 2.14.0 --dry-run` packages and verifies all ten crates at 2.14.0.
