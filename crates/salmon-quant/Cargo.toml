@@ -33,7 +33,7 @@ noodles-bgzf = "0.54"
 
 [dev-dependencies]
 tempfile = { workspace = true }
-noodles-bam = "0.98"
+noodles-bam = "0.101"
 noodles-sam = "0.93"
 # reading back RAD output in the end-to-end test
 libradicl = { workspace = true }
